@@ -79,8 +79,12 @@ install(FILES
     COMPONENT Devel
 )
 
+
 # Build Static Library
 if(INDI_BUILD_STATIC)
+    set(CMAKE_AUTOMOC ON)
+    set(CMAKE_AUTOUIC ON)
+    set(CMAKE_AUTORCC ON)
     add_library(${PROJECT_NAME}static STATIC)
 
     target_link_libraries(${PROJECT_NAME}static ${PROJECT_NAME}_OBJECT ${${PROJECT_NAME}_LIBS})
@@ -101,6 +105,10 @@ endif()
 
 # Build Shared Library
 if(INDI_BUILD_SHARED)
+    set(CMAKE_AUTOMOC ON)
+    set(CMAKE_AUTOUIC ON)
+    set(CMAKE_AUTORCC ON)
+
     add_library(${PROJECT_NAME} SHARED)
 
     target_link_libraries(${PROJECT_NAME} ${PROJECT_NAME}_OBJECT ${${PROJECT_NAME}_LIBS})
