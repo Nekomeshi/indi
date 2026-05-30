@@ -255,9 +255,9 @@ bool CatsMount::updateProperties()
 
     if (isConnected())
     {
-        // defineNumber(&GuideNSNP);
-        // defineNumber(&GuideWENP);
-        // defineNumber(&GuideRateNP);
+//        defineNumber(&GuideNSNP);
+//        defineNumber(&GuideWENP);
+        defineNumber(&GuideRateNP);
 
         defineText(&FirmwareTP);
         defineNumber(&EncoderStepNP);
@@ -274,9 +274,9 @@ bool CatsMount::updateProperties()
     }
     else
     {
-        // deleteProperty(GuideNSNP.getName());
-        // deleteProperty(GuideWENP.getName());
-        // deleteProperty(GuideRateNP.name);
+//        deleteProperty(GuideNSNP.getName());
+//        deleteProperty(GuideWENP.getName());
+        deleteProperty(GuideRateNP.name);
 
         deleteProperty(FirmwareTP.name);
         deleteProperty(EncoderStepNP.name);
