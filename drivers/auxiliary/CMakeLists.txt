@@ -362,3 +362,94 @@ SET(wake_on_lan_SRC
 add_executable(indi_wake_on_lan ${wake_on_lan_SRC})
 target_link_libraries(indi_wake_on_lan indidriver)
 install(TARGETS indi_wake_on_lan RUNTIME DESTINATION bin)
+
+
+########### TeleSkymapBT2 Middleware ##############
+IF (INDI_BUILD_CLIENT)
+    find_package(Python 3.11 COMPONENTS Development REQUIRED)
+    find_package(Boost REQUIRED COMPONENTS python)
+    Python_add_library(libtele_skymap_bt2_pycpp_module MODULE
+                       tele_skymap_bt2_pycpp_module.cpp)
+
+
+    SET(tele_skymap_bt2_SRC
+        tele_skymap_bt2.cpp
+        tele_skymap_bt2_pycpp_module.cpp)
+
+    IF (UNITY_BUILD)
+        ENABLE_UNITY_BUILD(tele_skymap_bt2 tele_skymap_bt2_SRC 10 cpp)
+    ENDIF ()
+
+    add_executable(indi_tele_skymap_bt2 ${tele_skymap_bt2_SRC})
+
+    target_include_directories(indi_tele_skymap_bt2 PRIVATE
+        ${CMAKE_BINARY_DIR}
+        ${CMAKE_BINARY_DIR}/libs/indibase
+        ${CMAKE_SOURCE_DIR}/libs/indibase
+    )
+
+    target_include_directories(libtele_skymap_bt2_pycpp_module PRIVATE
+        ${CMAKE_BINARY_DIR}
+        ${CMAKE_BINARY_DIR}/lib/indibase
+    )
+
+    target_link_libraries(indi_tele_skymap_bt2
+                        indidriver
+                        Python::Python
+                        Boost::python
+    ) 
+    target_link_libraries(libtele_skymap_bt2_pycpp_module
+        PRIVATE
+        Boost::python
+    )
+    # target_link_libraries(indi_tele_skymap_bt2 indidriver)
+    # target_link_libraries(indi_tele_skymap_bt2 ${PYTHON_LIBRARIES} -ldl -lutil)
+    # target_link_libraries(indi_tele_skymap_bt2  ${Boost_LIBRARIES} )
+
+    message(STATUS "PYTHON_LIBRARIES = ${PYTHON_LIBRARIES}")
+    message(STATUS "BOOST_LIBRARIES = ${Boost_LIBRARIES}")
+
+    #Copy Python file
+    FILE(COPY tele_skymap_bt2_client.py DESTINATION .)
+    FILE(COPY tele_skymap_bt2_ble.py DESTINATION .)
+    
+
+    install(TARGETS libtele_skymap_bt2_pycpp_module DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    install(TARGETS indi_tele_skymap_bt2 RUNTIME DESTINATION bin)
+    install(FILES 
+            tele_skymap_bt2_client.py 
+            DESTINATION 
+            bin)
+    install(FILES 
+            tele_skymap_bt2_ble.py 
+            DESTINATION 
+            bin)
+
+    # Python の .pth ファイルを自動生成してシステムにインストールする設定
+    # 1. 現在 CMake を実行している実際のユーザー名（環境変数 $USER）を取得する
+    # (sudo cmake された場合でも、元の一般ユーザー名を取得するために $SUDO_USER も考慮します)
+    if(NOT DEFINED ACTUAL_USER)
+        if(DEFINED ENV{SUDO_USER} AND NOT "$ENV{SUDO_USER}" STREQUAL "")
+            set(ACTUAL_USER $ENV{SUDO_USER})
+    	else()
+            set(ACTUAL_USER $ENV{USER})
+        endif()
+    endif()
+
+    # 2. 書き込むターゲットパスを組み立てる (ユーザー名を動的に埋め込み)
+    set(PYTHON_TARGET_PATH "/home/${ACTUAL_USER}/.local/lib/python3.11/site-packages")
+
+    # 3. インストール時に実行するスクリプトを定義
+    # (ビルド時ではなく、インスール時に直接ファイルを生成して配置します)
+    install(CODE "
+        set(PTH_FILE_PATH \"/usr/lib/python3/dist-packages/indi_tele_skymap_bt2.pth\")
+        message(STATUS \"Installing: \${PTH_FILE_PATH} with path: ${PYTHON_TARGET_PATH}\")
+        # ファイルにパスを書き込む
+        file(WRITE \${PTH_FILE_PATH} \"${PYTHON_TARGET_PATH}\\n\")
+    ")
+
+ELSE ()
+    MESSAGE(WARNING "Skipping build of INDI TeleSkymapBT2 driver since INDI POSIX Client is not built")
+ENDIF ()
+
+
