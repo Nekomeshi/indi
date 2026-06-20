@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 import sys
 import time
-import PyIndi
 from enum import Enum
 from pybleno import *
-import signal
-import tele_skymap_bt2_ble
- 
+from tele_skymap_bt2_ble import *
+
+import asyncio
+import indipyclient as ipc
 
 indiclient = None
 coordinateInterface = None
@@ -30,230 +30,283 @@ class GotoStatus(Enum):
     GOTO_ERROR = 3
     
  #communicate with Indi
-class IndiClient(PyIndi.BaseClient):
-    isConnected = False
+
+class IndiClient(ipc.IPyClient):
     __telescope = None
     __isSyncSupported = False
     __isGotoSupported = False
     __isAbortSupported = False
-
     __gotoStatus = GotoStatus.GOTO_IDLE
+    
+    async def rxevent(self, event):
+        if event.devicename == None:
+            if isinstance(event, ipc.Message):
+                self.__newMessage(event)
+                return
+            elif isinstance(event, ipc.ConnectionMade):
+                self.__serverConnected(event)
+                return
+            elif isinstance(event, ipc.ConnectionLost):
+                self.__serverDisconnected(event)
+                return
 
-    def __init__(self):
-        super(IndiClient, self).__init__()
-    def newDevice(self, d):
-        if d.getDeviceName()== getDevName():
-            pass
-        pass
-    def newProperty(self, p):
-        if p.getDeviceName() == getDevName():
-            #showMessage(p.getName())
+        if event.devicename != getDevName():
+            return
 
-            self.__telescope = p.getBaseDevice()
-            if p.getName() == "CONNECTION":
-                showMessage(p.getName() + ":" + getDevName())
-                self.connectDevice(getDevName())
-            elif p.getName()=="POLLING_PERIOD": 
-                nvp=p.getNumber()
-                print("poling " + str(nvp[0].value) )
-            elif p.getName() == "DEVICE_PORT":
-                print("port " + p.getText()[0].text)
+        if self.__telescope == None:
+            self.__telescope = event.device
+            print("new Device = " +  self.__telescope.devicename + "/ " + str(self.connected))
 
-            elif p.getName()=="EQUATORIAL_EOD_COORD": 
-                nvp=p.getNumber()
-                print("number " + str(nvp[0].value) + ":" + str(nvp[1].value))
-            elif p.getName()=="TIME_UTC": 
-                showMessage("settime")
+        if self.__telescope == None: #in case that event.device is None
+            return
 
-                # if setTime != None:
-                #     setTime.setOnTimeUpdatedCallback(self.onTimeUpdated)
 
-                if not runFromDriver():
-                    tx = p.getText()
-                    tx[0].text = "2020-10-04T07:56:07"
-                    tx[1].text = "9"
-                    self.sendNewText(tx)
+#        showMessage(str(event.devicename) + "/" + str(event.vectorname) + "/" + str(event.eventtype))
 
-            elif p.getName()=="GEOGRAPHIC_COORD": 
-                if not runFromDriver():# if this scipt run directly.
-                    nvp=p.getNumber()
-                    nvp[0].value = 35
-                    nvp[1].value = 139
-                    nvp[2].value = 30
-                    self.sendNewNumber(nvp)
-            elif p.getName()=="ENC_STEP": 
-                nvp=p.getNumber()
-                showMessage('EncStep = ' + str(nvp[0].value) + " / " + str(nvp[1].value))
-                if not runFromDriver():
-                    nvp[0].value = 8000
-                    nvp[1].value = 9000
-                    self.sendNewNumber(nvp)
-            elif p.getName()=="ENC_STEP_RA_INV": 
-                svp = p.getSwitch()
-                showMessage('ENC_STEP_RA_INV = ' + str(svp[0].s) + " / " + str(svp[1].s))
-                if not runFromDriver():
-                    svp[0].s=PyIndi.ISS_ON
-                    svp[1].s=PyIndi.ISS_OFF
-                    self.sendNewSwitch(svp)
-            elif p.getName()=="ENC_STEP_DEC_INV": 
-                svp = p.getSwitch()
-                showMessage('ENC_STEP_DEC_INV = ' + str(svp[0].s) + " / " + str(svp[1].s))
-                if not runFromDriver():
-                    svp[0].s=PyIndi.ISS_ON
-                    svp[1].s=PyIndi.ISS_OFF
-                    self.sendNewSwitch(svp)
-            elif p.getName()=="INIT_POS": 
-                pass
-            elif p.getName() == "ON_COORD_SET":
-                svp = p.getSwitch()
-                if svp.nsp == 1 or svp.nsp == 3:
-                    self.__isSyncSupported = True
-                    showMessage('Sync Supported')
-                if svp.nsp == 2 or svp.nsp == 3:
-                    self.__isGotoSupported = True
-                    showMessage('Goto Supported')
+        if event.eventtype == "Define":
+            await self.__newProperty(event)
+            return
+        elif event.eventtype == "Set":
+            if isinstance(event, ipc.setNumberVector):
+                await self.__newNumber(event)
+                return
+            if isinstance(event, ipc.setSwitchVector):
+                await self.__newSwitch(event)
+                return
+            if isinstance(event, ipc.setLightVector):
+                self.__newLight(event)
+                return
+        elif isinstance(event, ipc.Message):
+                self.__newMessage(event)
+                return
+                
+    async def __newProperty(self, event):
+        print("New Property " + str(event.vectorname))
+        if event.vectorname == "CONNECTION":
+            vector = self[event.devicename]["CONNECTION"]
+            # 既に接続済みなら何もしない
+            if vector["CONNECT"] == "On":
+                showMessage(event.devicename + " is already connected")
+                return
 
-            elif p.getName() == "TELESCOPE_ABORT_MOTION":
-                self.__isAbortSupported = True
-                showMessage('Abort Supported')
+            print("send CONNECT=On")
 
-        pass
-    def removeProperty(self, p):
-        pass
-    def newBLOB(self, bp):
-        pass
-    def newSwitch(self, svp):
-        if svp.name == "GOTO_STATE":
-            if svp[0].s == 1:#GOTO_IDLE
-                self.__gotoStatus = GotoStatus.GOTO_IDLE
-            elif svp[1].s == 1:#GOTO_BUSY
-                self.__gotoStatus = GotoStatus.GOTO_BUSY
-            elif svp[2].s == 1:#GOTO_COMPLETE
-                self.__gotoStatus = GotoStatus.GOTO_COMPLETE
-                gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.COMPLETED)
-            elif svp[3].s == 1:#GOTO_ERROR
-                self.__gotoStatus = GotoStatus.GOTO_ERROR
-                gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.SLEW_ERROR)
-        pass
-    def newNumber(self, nvp):
-        if nvp.name == "EQUATORIAL_EOD_COORD": 
+            await vector.send_newSwitchVector(
+                members={
+                    "CONNECT": "On",
+                    "DISCONNECT": "Off"
+                })
+            showMessage("Connecting to " + event.devicename)
+
+            return
+        elif event.vectorname =="TIME_UTC":
+            showMessage("settime")
+            vector = self[event.devicename]["TIME_UTC"]
+            # if setTime != None:
+            #     setTime.setOnTimeUpdatedCallback(self.onTimeUpdated)
+
+            if not runFromDriver():
+                await vector.send_newTextVector(
+                    members={
+                        "UTC": "2020-10-04T07:56:07",
+                        "OFFSET": "9"
+                    })
+            return
+        elif event.vectorname == "GEOGRAPHIC_COORD":
+            print("coord")
+            vector = self[event.devicename]["GEOGRAPHIC_COORD"]
+            if not runFromDriver():  # if this scipt run directly.
+                await vector.send_newNumberVector(
+                    members={
+                        "LAT": 35,
+                        "LONG": 139,
+                        "ELEV": 30
+                   })
+            return
+        elif event.vectorname == "ENC_STEP":
+            vector = self[event.devicename]["ENC_STEP"]
+            if not runFromDriver():
+                await vector.send_newNumberVector(
+                    members={"RA_ENC_STEP": 8000,
+                            "DEC_ENC_STEP":9000
+
+                   })
+            return
+        elif event.vectorname == "ENC_STEP_RA_INV":
+            vector = self[event.devicename]["ENC_STEP_RA_INV"]
+            if not runFromDriver():
+                await vector.send_newSwitchVector(
+                    members={
+                    	"CONNECT": "On",
+                    	"DISCONNECT": "Off"
+                  })
+            return
+        elif event.vectorname == "ENC_STEP_DEC_INV":
+            vector = self[event.devicename]["ENC_STEP_DEC_INV"]
+            if not runFromDriver():
+                await vector.send_newSwitchVector(
+                    members={
+                     	"CONNECT": "On",
+                        "DISCONNECT": "Off"
+                })
+            return
+        elif event.vectorname == "ON_COORD_SET":
+            vector = self[event.devicename]["ON_COORD_SET"]
+            sz = len(vector)
+            if sz == 1 or sz == 3:
+                self.__isSyncSupported = True
+                showMessage('Sync Supported')
+            if sz == 2 or sz == 3:
+                self.__isGotoSupported = True
+                showMessage('Goto Supported')
+            return
+        elif event.vectorname == "TELESCOPE_ABORT_MOTION":
+            self.__isAbortSupported = True
+            showMessage('Abort Supported')
+            return
+        elif event.vectorname == "GOTO_STATE": #使われていないっぽい
+            print(str(self[event.devicename]["GOTO_STATE"]))
+            return
+    async def __newNumber(self, event):
+        print("New Number " + str(event.vectorname))
+        if event.vectorname == "EQUATORIAL_EOD_COORD":
             # with open('aaaa.txt', mode='a') as f:
             #     f.write('RaDec =  ' + str(nvp[0].value) + "/" + str(nvp[1].value))
             #     f.write('\n')
             if initCoorindate != None and initCoorindate.isInitRequested():
-#                globals()['teleSkymapObject'].initRequest()
-                init_pos=self.__telescope.getSwitch('INIT_POS')
-                if init_pos != None:
-                    init_pos[0].s=PyIndi.ISS_ON
-                    self.sendNewSwitch(init_pos)
+##              globals()['teleSkymapObject'].initRequest()
+                vector = self[event.devicename]["INIT_POS"]
+                if vector != None:
+                    await vector.send_newSwitchVector(
+                        members={
+                             "Init": "On"
+                    })
 
             elif coordinateInterface != None:
-                showMessage('RaDec = ' + str(nvp[0].value) + " / " + str(nvp[1].value) + " / state = " + str(nvp[0].nvp.s))
+                vector = self[event.devicename]["EQUATORIAL_EOD_COORD"]
+                showMessage('RaDec = ' + str(vector["RA"]) + " / " + str(vector["DEC"]) + " state = " + vector.state)
+                ips = IPState.IDLE
+                if vector.state == "Idle":
+                    ips = IPState.IDLE
+                elif vector.state == "Ok":
+                    ips = IPState.OK
+                elif vector.state == "Busy":
+                    ips = IPState.BUSY
+                else:
+                    ips = IPState.ALERT
+                    
                 if self.__gotoStatus == GotoStatus.GOTO_BUSY:
-                    coordinateInterface.setRaDec([nvp[0].value, nvp[1].value], PyIndi.IPS_BUSY)
+                    coordinateInterface.setRaDec([float(vector["RA"]), float(vector["DEC"])], IPState.BUSY)
                 elif self.__gotoStatus == GotoStatus.GOTO_ERROR:
-                    coordinateInterface.setRaDec([nvp[0].value, nvp[1].value], PyIndi.IPS_ALERT)
+                    coordinateInterface.setRaDec([float(vector["RA"]), float(vector["DEC"])], IPState.ALERT)
                     self.__gotoStatus == GotoStatus.GOTO_IDLE
                 else:
                     if self.__gotoStatus == GotoStatus.GOTO_COMPLETE:
                         self.__gotoStatus == GotoStatus.GOTO_IDLE
-                    coordinateInterface.setRaDec([nvp[0].value, nvp[1].value], nvp[0].nvp.s)
+                    coordinateInterface.setRaDec([float(vector["RA"]), float(vector["DEC"])], ips)
                     
-                if nvp[0].nvp.s == 0:#IPS_IDLE,
+                if ips == IPState.IDLE:
                     pass
-                elif nvp[0].nvp.s == 1:#IPS_OK,
-                    if  gotoInterface.getGoToStatus() == tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.SLEWING:
-                        gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.COMPLETED)
+                elif ips == IPState.OK:
+                    if  gotoInterface.getGoToStatus() == GoToCharacteristic.GoToStatus.SLEWING:
+                        gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.COMPLETED)
 
-                    elif gotoInterface.getGoToStatus() == tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.CANCELING:
-                        gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.CANCELLED)
-                elif nvp[0].nvp.s == 2:#IPS_BUSY,
+                    elif gotoInterface.getGoToStatus() == GoToCharacteristic.GoToStatus.CANCELING:
+                        gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.CANCELLED)
+                elif ips == IPState.BUSY:#IPS_BUSY,
                     pass
                 else:#IPS_ALERT
-                    if  gotoInterface.getGoToStatus() == tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.SLEWING:
-                        gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.SLEW_ERROR)
+                    if  gotoInterface.getGoToStatus() == GoToCharacteristic.GoToStatus.SLEWING:
+                        gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.SLEW_ERROR)
                     else:
-                        gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.CANCEL_ERROR)
+                        gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.CANCEL_ERROR)
+        elif event.vectorname == "FIELD_OF_VIEW":
+            vector = self[event.devicename]["FIELD_OF_VIEW"]
+            showMessage('FoV =' + str(vector['FOV_WIDTH']) + '/' + str(vector['FOV_HEIGHT]']) + '/' + str(vector['FOV_ROT']))
+            coordinateInterface.setFoV(float(vector['FOV_WIDTH']), float(vector['FOV_HEIGHT']),float(vector['FOV_ROT']))                        
+        pass
 
-                print('RaDec =  ' + str(nvp[0].value) + "/" + str(nvp[1].value))
-        elif nvp.name == "FIELD_OF_VIEW":
-            showMessage('FoV =' + str(nvp[0].value) + '/' + str(nvp[1].value) + '/' + str(nvp[2].value))
-            coordinateInterface.setFoV([nvp[0].value, nvp[1].value, nvp[2].value])
+    async def __newSwitch(self, event):
+        print("New Switch " + str(event.vectorname))
+        if event.vectorname == "GOTO_STATE": #使われていないっぽい どうやってGoToの状態を返しているんだ？
+            vector = self[event.devicename]["GOTO_STATE"]
+            print(str(vector))
+            if vector["GOTO_IDLE"] == "On":
+                self.__gotoStatus = GotoStatus.GOTO_IDLE
+            elif vector["GOTO_BUSY"] == "On":
+                self.__gotoStatus = GotoStatus.GOTO_BUSY
+            elif vector["GOTO_COMPLETE"] == "On":
+                self.__gotoStatus = GotoStatus.GOTO_COMPLETE
+                gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.COMPLETED)
+            elif vector["GOTO_ERROR"] == "On":
+                self.__gotoStatus = GotoStatus.GOTO_ERROR
+                gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.SLEW_ERROR)
+        pass
+    def __newMessage(self, event):
+        print("New Message " + str(event.message))
+        pass
+    def __newLight(self, event):
+        pass
+    def __serverConnected(self, event):
+        print("Server Connected ")
+        pass
+    def __serverDisconnected(self, event):
+        print("Server Disconnected")
+        pass
 
-        pass
-    def newText(self, tvp):
-        pass
-    def newLight(self, lvp):
-        pass
-    def newMessage(self, d, m):
-        showMessage('New message from telescope:' + d.messageQueue(m))
-        pass
-    def serverConnected(self):
-        self.isConnected = True
-        pass
-    def serverDisconnected(self, code):
-        self.isConnected = False
-        pass
-    def onGeoLocUpdated(self, geoloc):
+
+    async def onGeoLocUpdated(self, geoloc):
         if(self.__telescope == None):
             showMessage('Telescope not connected')
         else:
             loc = geoloc.decode().split('/')
-            pos = self.__telescope.getNumber('GEOGRAPHIC_COORD')
-            pos[0].value = float(loc[0])
-            pos[1].value = float(loc[1])
-            pos[2].value = 0.0
-            self.sendNewNumber(pos)
-
-    def onTimeUpdated(self, tm):
+            vector = self[self.__telescope.devicename]['GEOGRAPHIC_COORD']
+            await vector.send_newNumberVector(members = {"LAT":float(loc[0]), "LONG": float(loc[1]), "ELEV": 0})
+    async def onTimeUpdated(self, tm):
         if(self.__telescope == None):
             showMessage('Telescope not connected')
         else:
             showMessage(tm.decode())
             tma = tm.decode().split('/')
-            timeUTC = self.__telescope.getText('TIME_UTC')
-            timeUTC[0].text = tma[0]
-            timeUTC[1].text = tma[1]
-            showMessage(timeUTC[0].text)
-            showMessage(timeUTC[1].text)
-            self.sendNewText(timeUTC)
-    def onGoToOrdered(self, ra, dec):
+            vector = self[self.__telescope.devicename]['TIME_UTC']
+            await vector.send_newTextVector(members={'UTC':tma[0], 'OFFSET':tma[1]})
+    async def onGoToOrdered(self, ra, dec):
         global gotoInterface
         if(self.__telescope == None):
             showMessage('Telescope not connected')
-            gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.SLEW_ERROR)
+            gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.SLEW_ERROR)
         elif not self.__isGotoSupported:
             showMessage('Goto Not Suppoted')
-            gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.SLEW_ERROR)            
+            gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.SLEW_ERROR)
         else:
             showMessage("GoTo Ordered  RA: " + str(ra) + " DEC:" + str(dec))
-            onset = self.__telescope.getSwitch('ON_COORD_SET')
-            onset[0].s=PyIndi.ISS_OFF   #Track
-            onset[1].s=PyIndi.ISS_ON    #Slew
-            onset[2].s=PyIndi.ISS_OFF   #Sync
-            self.sendNewSwitch(onset)
+            vector = self[self.__telescope.devicename]['ON_COORD_SET']
+            await vector.send_newSwitchVector(members={'TRACK':'Off', 'SLEW':'On', 'SYNC':'Off'})
 
-            radec = self.__telescope.getNumber('EQUATORIAL_EOD_COORD')
-            radec[0].value = float(ra)
-            radec[1].value = float(dec)
-            self.sendNewNumber(radec)
-            gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.SLEWING)
+            vector = self[self.__telescope.devicename]['EQUATORIAL_EOD_COORD']
+            await vector.send_newNumberVector(members={'RA': float(ra), 'DEC':float(dec)})
+            gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.SLEWING)
 
-    def onAbortOrdered(self):
+    async def onAbortOrdered(self):
         global gotoInterface
         if(self.__telescope == None):
             showMessage('Telescope not connected')
-            gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.CANCEL_ERROR)
+            gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.CANCEL_ERROR)
         elif not self.__isAbortSupported:
             showMessage('Abort Not Suppoted')
-            gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.CANCEL_ERROR)
+            gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.CANCEL_ERROR)
         else:
             showMessage("Abort Ordered")
-            abortSW = self.__telescope.getSwitch("TELESCOPE_ABORT_MOTION")
-            abortSW[0].s = PyIndi.ISS_ON
-            self.sendNewSwitch(abortSW)
-            gotoInterface.setGoToStatus(tele_skymap_bt2_ble.GoToCharacteristic.GoToStatus.CANCELING)
-            
+            vector = self[self.__telescope.devicename]["TELESCOPE_ABORT_MOTION"]
+            await vector.send_newSwitchVector(members={'ABORT':'On'})
+            gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.CANCELING)
+
+    async def hardware(self):
+        while getRunningStatus():
+            await asyncio.sleep(1)
+        self.shutdown()
+
+
 def runFromDriver():
     try:
         globals()['teleSkymapObject'].getRunningStatus()
@@ -314,17 +367,17 @@ class BlenoCtrl:
             global setGeoLoc
             global gotoInterface
             
-            coordinateInterface = tele_skymap_bt2_ble.RaDecCharacteristic('ed0F')
-            initCoorindate = tele_skymap_bt2_ble.InitCharacteristic('ed0e')
-            setTime = tele_skymap_bt2_ble.ReceiveStringCharacteristic('ed0c')
-            setTime.setOnStringReceivedCallback(indiclient.onTimeUpdated)
+            coordinateInterface = RaDecCharacteristic('ed0F')
+            initCoorindate = InitCharacteristic('ed0e')
+            setTime = ReceiveStringCharacteristic('ed0c')
+            setTime.setOnStringReceivedCallback(indiclient.onTimeUpdated, True)
 
-            setGeoLoc = tele_skymap_bt2_ble.ReceiveStringCharacteristic('ed0d')
-            setGeoLoc.setOnStringReceivedCallback(indiclient.onGeoLocUpdated)
+            setGeoLoc = ReceiveStringCharacteristic('ed0d')
+            setGeoLoc.setOnStringReceivedCallback(indiclient.onGeoLocUpdated, True)
 
-            gotoInterface = tele_skymap_bt2_ble.GoToCharacteristic('ed0b')
-            gotoInterface.setOnGoToReceivedCallback(indiclient.onGoToOrdered)
-            gotoInterface.setOnCancelReceivedCallback(indiclient.onAbortOrdered)
+            gotoInterface = GoToCharacteristic('ed0b')
+            gotoInterface.setOnGoToReceivedCallback(indiclient.onGoToOrdered, True)
+            gotoInterface.setOnCancelReceivedCallback(indiclient.onAbortOrdered, True)
 
 
 #            showMessage("Not Error")
@@ -361,50 +414,18 @@ class BlenoCtrl:
         self.bleno.disconnect()
         showMessage('bleno disconnected')
 
-def shutdownClient():
-    global indiclient
-    if indiclient is not None:
-        try:
-            if indiclient.isConnected:
-                indiclient.disconnectServer()
-                while indiclient.isConnected:
-                    time.sleep(1)
-                
-            # SWIGのC++オブジェクト参照を強制的に解放
-#            indiclient.__disown__() 
-#            del indiclient
-#            indiclient = None
-        except Exception as e:
-            print(f"Shutdown error: {e}")
-
-
 def main():
     global indiclient
-    indiclient=IndiClient()
- #   blenoCtrl = BlenoCtrl()
- #   blenoCtrl.startBleno()
- 
-    indiclient.setServer("localhost",7624)
 
-    indiclient.watchDevice(getDevName())
-    if getRunningStatus():
-        try:
-            indiclient.connectServer()
-            while not indiclient.isConnected:
-                time.sleep(1)
+    indiclient = IndiClient()
 
-            while True:
-                time.sleep(1)
-                if not getRunningStatus():
-                    break
+    blenoCtrl = BlenoCtrl()
+    blenoCtrl.startBleno()
 
-        except OSError:
-            showMessage('oeerror ' + str(getRunningStatus()))
+    asyncio.run(indiclient.asyncrun())
 
-#    shutdownClient()
-
-#    blenoCtrl.stopBleno()
-#    del blenoCtrl
+    blenoCtrl.stopBleno()
+    del blenoCtrl
     showMessage('Python end running')
 
 if __name__ == '__main__':

@@ -453,58 +453,6 @@ void TeleSkymapBT2::stopClientThread()
         return;
     } 
     m_pPyCppModule->setRunningStatus(false);
-
-
-
-// 1. まずPythonのメインループのフラグを落とす
-    m_pPyCppModule->setRunningStatus(false);
-// 2. 【最重要】C++側から直接、INDIサーバーとのソケット通信を物理的に切断する
-    // これにより、CatsMount等からの定期メッセージはソケットレベルで完全に遮断され、
-    // 裏で動いている通信スレッド（processSocket）は「ソケットが閉じられた」ことを検知して
-    // 自発的かつ即座に安全に受信ループを終了します。
-    PyGILState_STATE gstate = PyGILState_Ensure();
-    try {
-        // Pythonの `indiclient`（実体はC++のINDI::BaseClientを継承したもの）を取得
-        object main_module = import("__main__");
-        if ((*m_pMainNamespace).has_key("indiclient")) {
-            // Python上の indiclient オブジェクトの参照を取得
-            object py_client = main_module.attr("indiclient");
-            
-            // boost::python の extract を使って、C++の INDI::BaseClient ポインタとして取り出す
-            extract<INDI::BaseClient*> get_client(py_client);
-            if (get_client.check()) {
-                INDI::BaseClient* client = get_client();
-                if (client && client->isServerConnected()) {
-                    LOG_INFO("Closing INDI socket from C++ side directly...");
-                    client->disconnectServer(); // C++の関数を直接叩いてソケットを閉じる
-                }
-            }
-        }
-    } catch (error_already_set const &) {
-        PyErr_Print();
-    }
-    PyGILState_Release(gstate);
-
-/*
-    // 2. GILを確実に確保した状態で、Python側のINDIクライアントを完全破棄する
-    PyGILState_STATE gstate = PyGILState_Ensure();
-    try {
-        // Pythonの `shutdown_client()` 関数を実行する
-        object main_module = import("__main__");
-        if ((*m_pMainNamespace).has_key("shutdownClient")) {
-            object shutdown_func = main_module.attr("shutdownClient");
-            shutdown_func(); // Python側で明示的に切断＆delを実行
-        }
-    } catch (error_already_set const &) {
-        PyErr_Print();
-    }
-    PyGILState_Release(gstate); // GIL解放
-
-    pthread_join(mClientThread, NULL);
-
-    gstate = PyGILState_Ensure();
-    PyGILState_Release(gstate); // GIL解放
-*/
     LOG_INFO("Client stopped");    
 }
 

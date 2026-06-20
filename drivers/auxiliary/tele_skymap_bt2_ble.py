@@ -5,13 +5,16 @@ import struct
 import sys
 import traceback
 import threading
+import asyncio
+
+class IPState(IntEnum):
+    IDLE = 0
+    OK = 1
+    BUSY = 2
+    ALERT = 3
 
 class RaDecCharacteristic(Characteristic):
-    class IPState(IntEnum):
-        IDLE = 0
-        OK = 1
-        BUSY = 2
-        ALERT = 3
+
 
     _isSynced = False
     _radec = [0.0,0.0]
@@ -132,6 +135,7 @@ class InitCharacteristic(Characteristic):
 class ReceiveStringCharacteristic(Characteristic):
     _lock = threading.Lock()
     _onStringReceived = None
+    _isAwaitNeeded = False
 
     def __init__(self, uuid):
         Characteristic.__init__(self, {
@@ -147,7 +151,10 @@ class ReceiveStringCharacteristic(Characteristic):
         print('TimeCharacteristic - %s - onWriteRequest: value = %s' % (self['uuid'], data))
         self._lock.acquire()
         if self._onStringReceived != None:
-            self._onStringReceived(data)
+            if self._isAwaitNeeded:
+                asyncio.run(self._onStringReceived(data))
+            else:
+                self._onStringReceived(data)
         self._lock.release()
 
         callback(Characteristic.RESULT_SUCCESS)
@@ -162,8 +169,9 @@ class ReceiveStringCharacteristic(Characteristic):
         
         self._updateValueCallback = None
 
-    def setOnStringReceivedCallback(self, callback):
+    def setOnStringReceivedCallback(self, callback, awaitNeeded):
         self._onStringReceived = callback
+        self._isAwaitNeeded = awaitNeeded
 
 
 class GoToCharacteristic(Characteristic):
@@ -180,7 +188,10 @@ class GoToCharacteristic(Characteristic):
 
 
     _onGoToReceived = None
+    _isAwaitNeeded_GoToReceived = False
     _onCancelReceived = None
+    _isAwaitNeededCancelReceived = False
+
 
     _gotoStatus = GoToStatus.IDLE
 
@@ -224,11 +235,17 @@ class GoToCharacteristic(Characteristic):
             radec = d[1:].split('/')
             self.setGoToStatus(self.GoToStatus.SLEW_ORDERED)
             if self._onGoToReceived != None:
-                self._onGoToReceived(float(radec[0]), float(radec[1]))
+                if self._isAwaitNeeded_GoToReceived:
+                    asyncio.run(self._onGoToReceived(float(radec[0]), float(radec[1])))
+                else:
+                    self._onGoToReceived(float(radec[0]), float(radec[1]))
         elif d[0] == 'a':#abort
             self.setGoToStatus(self.GoToStatus.CANCEL_ORDERED)
             if self._onCancelReceived != None:
-                self._onCancelReceived()
+                if self._isAwaitNeededCancelReceived:
+                    asyncio.run(self._onCancelReceived())
+                else:
+                    self._onCancelReceived()
 
         callback(Characteristic.RESULT_SUCCESS)
         
@@ -242,9 +259,11 @@ class GoToCharacteristic(Characteristic):
         
         self._updateValueCallback = None
 
-    def setOnGoToReceivedCallback(self, callback):
+    def setOnGoToReceivedCallback(self, callback, awaitNeeded):
         self._onGoToReceived  = callback
+        self._isAwaitNeeded_GoToReceived = awaitNeeded
     
-    def setOnCancelReceivedCallback(self, callback):
+    def setOnCancelReceivedCallback(self, callback, awaitNeeded):
         self._onCancelReceived  = callback
+        self._isAwaitNeededCancelReceived = awaitNeeded
         
