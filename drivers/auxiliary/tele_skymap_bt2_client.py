@@ -222,8 +222,8 @@ class IndiClient(ipc.IPyClient):
                         gotoInterface.setGoToStatus(GoToCharacteristic.GoToStatus.CANCEL_ERROR)
         elif event.vectorname == "FIELD_OF_VIEW":
             vector = self[event.devicename]["FIELD_OF_VIEW"]
-            showMessage('FoV =' + str(vector['FOV_WIDTH']) + '/' + str(vector['FOV_HEIGHT]']) + '/' + str(vector['FOV_ROT']))
-            coordinateInterface.setFoV(float(vector['FOV_WIDTH']), float(vector['FOV_HEIGHT']),float(vector['FOV_ROT']))                        
+            showMessage('FoV =' + str(vector['FOV_WIDTH']) + '/' + str(vector['FOV_HEIGHT']) + '/' + str(vector['ORIENTATION']))
+            coordinateInterface.setFoV([float(vector['FOV_WIDTH']), float(vector['FOV_HEIGHT']),float(vector['ORIENTATION'])])
         pass
 
     async def __newSwitch(self, event):
