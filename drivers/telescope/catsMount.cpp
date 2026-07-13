@@ -226,8 +226,8 @@ bool CatsMount::initProperties()
     IUFillNumberVector(&GuideRateNP, GuideRateN, 2, getDeviceName(), "GUIDE_RATE", "Guiding Rate", MOTION_TAB, IP_RW, 0,
                        IPS_IDLE);
 
-    GI::initProperties(MOTION_TAB);
     setDriverInterface(getDriverInterface() | GUIDER_INTERFACE);
+    GI::initProperties(MOTION_TAB);
 
     return true;
 }
@@ -250,6 +250,8 @@ bool CatsMount::updateProperties()
 //        fileout("updateproperties\n");
 
     INDI::Telescope::updateProperties();
+    GI::updateProperties();
+
     DEBUG(DBG_SCOPE, "CatsMount::updatePropaties");
 
 
