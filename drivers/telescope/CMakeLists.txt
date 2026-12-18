@@ -274,3 +274,19 @@ add_executable(indi_alpaca_telescope
 target_link_libraries(indi_alpaca_telescope indidriver ${HTTPLIB_LIBRARY})
 
 install(TARGETS indi_alpaca_telescope RUNTIME DESTINATION bin)
+
+
+# ########## CatsMount Telescope ##############
+SET(catsmount_SRC
+    catsMount.cpp
+    catsMountCtrl.cpp)
+
+IF (UNITY_BUILD)
+    ENABLE_UNITY_BUILD(catsMount catsmount_SRC 10 cpp)
+ENDIF ()
+
+add_executable(indi_catsmount ${catsmount_SRC})
+
+target_link_libraries(indi_catsmount indidriver)
+
+install(TARGETS indi_catsmount RUNTIME DESTINATION bin)
