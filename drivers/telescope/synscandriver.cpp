@@ -39,7 +39,7 @@ constexpr uint16_t SynscanDriver::SIM_SLEW_RATE[];
 
 SynscanDriver::SynscanDriver(): GI(this)
 {
-    setVersion(2, 0);
+    setVersion(2, 1);
 
     m_MountInfo.push_back("--");
     m_MountInfo.push_back("--");
@@ -589,9 +589,7 @@ bool SynscanDriver::SetAltAzMode(bool enable)
 {
     IUResetSwitch(&GotoModeSP);
 
-    MountTypeSP.reset();
-    MountTypeSP[MOUNT_ALTAZ].setState(enable ? ISS_ON : ISS_OFF);
-    MountTypeSP[MOUNT_EQ_GEM].setState(!enable ? ISS_ON : ISS_OFF);
+    setMountType(enable ? MOUNT_ALTAZ : MOUNT_EQ_GEM);
 
     if (enable)
     {
@@ -746,7 +744,7 @@ bool SynscanDriver::SetCurrentPark()
         return false;
 
     uint32_t n1 = 0, n2 = 0;
-    sscanf(res, "%ux,%ux#", &n1, &n2);
+    sscanf(res, "%x,%x#", &n1, &n2);
     double az  = static_cast<double>(n1) / 0x100000000 * 360.0;
     double al  = static_cast<double>(n2) / 0x100000000 * 360.0;
     al = rangeDec(al);

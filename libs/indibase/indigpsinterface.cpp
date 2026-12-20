@@ -24,6 +24,15 @@
 
 #include <cstring>
 #include <cmath>
+#ifdef __linux__
+#include <cerrno>
+#include <cstdlib>
+#include <ctime>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#endif
 
 namespace INDI
 {
@@ -166,7 +175,7 @@ bool GPSInterface::updateProperties()
         }
         else if (PeriodNP[0].getValue() > 0)
         {
-            m_UpdateTimer.setInterval(PeriodNP[0].getValue());
+            m_UpdateTimer.setInterval(PeriodNP[0].getValue() * 1000);
             m_UpdateTimer.start();
         }
     }
@@ -179,6 +188,11 @@ bool GPSInterface::updateProperties()
         m_DefaultDevice->deleteProperty(SystemTimeUpdateSP);
         m_UpdateTimer.stop();
         m_SystemTimeUpdated = false;
+
+#ifdef __linux__
+        // Restore NTP on disconnect if we were the ones who disabled it
+        restoreNTPOnDisconnect();
+#endif
     }
 
     return true;
@@ -267,23 +281,237 @@ bool GPSInterface::processSwitch(const char * dev, const char * name, ISState * 
 bool GPSInterface::setSystemTime(time_t &raw_time)
 {
 #ifdef __linux__
-#if defined(__GNU_LIBRARY__)
-#if (__GLIBC__ >= 2) && (__GLIBC_MINOR__ > 30)
-    timespec sTime = {};
-    sTime.tv_sec = raw_time;
-    if (clock_settime(CLOCK_REALTIME, &sTime) == -1)
-        DEBUGFDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_WARNING, "Failed to update system time: %s", strerror(errno));
-#else
-    stime(&raw_time);
-#endif
-#else
-    stime(&raw_time);
-#endif
+    // NTP is switched off to set the time and back on right away, at most once per connection: every SetNTP call
+    // stops or starts the NTP service, and SetNTP(true) enables the first NTP unit timedated finds, which may not be
+    // the one the user had. Without an active NTP service the time is just set.
+    if (isNTPActive())
+    {
+        // A clock that NTP already keeps synchronized is more accurate than the whole seconds of a GPS fix.
+        const std::vector<std::string> busctlArgs = {"get-property", "org.freedesktop.timedate1", "/org/freedesktop/timedate1",
+                                                     "org.freedesktop.timedate1", "NTPSynchronized"
+                                                    };
+        const std::vector<std::string> gdbusArgs = {"--method", "org.freedesktop.DBus.Properties.Get",
+                                                    "org.freedesktop.timedate1", "NTPSynchronized"
+                                                   };
+        std::string output;
+        // busctl prints "b true", gdbus prints "(<true>,)"
+        if (timedateCall(busctlArgs, gdbusArgs, &output) && output.find("true") != std::string::npos)
+        {
+            DEBUGDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_SESSION,
+                        "System time is already synchronized by NTP, not changing it.");
+            return true;
+        }
+
+        // The GPS time is already in, from now on the clock belongs to the NTP service.
+        if (m_SystemTimeUpdated)
+        {
+            DEBUGDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_DEBUG,
+                        "System time already set from GPS in this connection, leaving it to NTP.");
+            return true;
+        }
+    }
+    m_SystemTimeUpdated = true;
+
+    // timedate1 SetTime refuses to change the clock while NTP synchronization is active.
+    disableNTPForGPSTime();
+
+    // SetTime takes microseconds since the epoch (UTC), so the host timezone does not matter.
+    const std::string usec = std::to_string(static_cast<int64_t>(raw_time) * 1000000LL);
+    const std::vector<std::string> busctlArgs = {"call", "org.freedesktop.timedate1", "/org/freedesktop/timedate1",
+                                                 "org.freedesktop.timedate1", "SetTime", "xbb", usec, "false", "false"
+                                                };
+    const std::vector<std::string> gdbusArgs = {"--method", "org.freedesktop.timedate1.SetTime", usec, "false", "false"};
+    bool rc = timedateCall(busctlArgs, gdbusArgs);
+    if (!rc)
+        DEBUGDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_WARNING,
+                    "Failed to update system time via org.freedesktop.timedate1 SetTime. "
+                    "Ensure polkit allows org.freedesktop.timedate1.set-time for this user.");
+
+    // SetNTP(false) also disables the NTP service at boot. Turn it back on right away instead of waiting for the
+    // GPS to disconnect, so that a crash or a power cut cannot leave the system without time synchronization.
+    restoreNTPOnDisconnect();
+    return rc;
 #else
     INDI_UNUSED(raw_time);
-#endif
     return true;
+#endif
 }
+
+
+#ifdef __linux__
+//////////////////////////////////////////////////////////////////////
+///
+//////////////////////////////////////////////////////////////////////
+bool GPSInterface::runCommand(const std::vector<std::string> &args, std::string *output)
+{
+    // Build argv before fork, the child may only make async-signal-safe calls.
+    std::vector<char *> argv;
+    for (const auto &arg : args)
+        argv.push_back(const_cast<char *>(arg.c_str()));
+    argv.push_back(nullptr);
+
+    int pipefd[2] = {-1, -1};
+    if (output != nullptr && pipe(pipefd) != 0)
+        return false;
+
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        // Child process: the driver's stdin/stdout are the INDI protocol channel, so they must not be inherited.
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0)
+            dup2(devnull, STDIN_FILENO);
+        if (output != nullptr)
+        {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+        }
+        else if (devnull >= 0)
+            dup2(devnull, STDOUT_FILENO);
+        if (devnull > STDERR_FILENO)
+            close(devnull);
+
+        execvp(argv[0], argv.data());
+        _exit(EXIT_FAILURE);
+    }
+    else if (pid < 0)
+    {
+        DEBUGFDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_WARNING,
+                     "Failed to fork for command %s: %s", argv[0], strerror(errno));
+        if (output != nullptr)
+        {
+            close(pipefd[0]);
+            close(pipefd[1]);
+        }
+        return false;
+    }
+
+    if (output != nullptr)
+    {
+        close(pipefd[1]);
+        output->clear();
+        char buffer[256];
+        ssize_t n;
+        while ((n = read(pipefd[0], buffer, sizeof(buffer))) != 0)
+        {
+            if (n > 0)
+                output->append(buffer, n);
+            else if (errno != EINTR)
+                break;
+        }
+        close(pipefd[0]);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+//////////////////////////////////////////////////////////////////////
+///
+//////////////////////////////////////////////////////////////////////
+bool GPSInterface::timedateCall(const std::vector<std::string> &busctlArgs, const std::vector<std::string> &gdbusArgs,
+                                std::string *output)
+{
+    std::vector<std::string> args;
+
+    if (getenv("FLATPAK_ID") == nullptr)
+    {
+        args = {"busctl"};
+        args.insert(args.end(), busctlArgs.begin(), busctlArgs.end());
+        return runCommand(args, output);
+    }
+
+    // Inside Flatpak, the system bus socket only exists if a --system-talk-name permission was granted.
+    // busctl is not part of the runtime, but gdbus is.
+    if (access("/run/dbus/system_bus_socket", F_OK) == 0)
+    {
+        args = {"gdbus", "call", "--system", "--dest", "org.freedesktop.timedate1", "--object-path", "/org/freedesktop/timedate1"};
+        args.insert(args.end(), gdbusArgs.begin(), gdbusArgs.end());
+        if (runCommand(args, output))
+            return true;
+    }
+
+    // Fall back to running busctl on the host.
+    args = {"flatpak-spawn", "--host", "busctl"};
+    args.insert(args.end(), busctlArgs.begin(), busctlArgs.end());
+    return runCommand(args, output);
+}
+
+//////////////////////////////////////////////////////////////////////
+///
+//////////////////////////////////////////////////////////////////////
+bool GPSInterface::isNTPActive()
+{
+    std::string output;
+    if (!timedateCall({"get-property", "org.freedesktop.timedate1", "/org/freedesktop/timedate1", "org.freedesktop.timedate1", "NTP"},
+                      {"--method", "org.freedesktop.DBus.Properties.Get", "org.freedesktop.timedate1", "NTP"},
+                      &output))
+        return false;
+
+    // busctl prints "b true", gdbus prints "(<true>,)"
+    return output.find("true") != std::string::npos;
+}
+
+//////////////////////////////////////////////////////////////////////
+///
+//////////////////////////////////////////////////////////////////////
+bool GPSInterface::setNTPEnabled(bool enabled)
+{
+    const std::string value = enabled ? "true" : "false";
+    return timedateCall({"call", "org.freedesktop.timedate1", "/org/freedesktop/timedate1", "org.freedesktop.timedate1", "SetNTP", "bb", value, "false"},
+                        {"--method", "org.freedesktop.timedate1.SetNTP", value, "false"});
+}
+
+//////////////////////////////////////////////////////////////////////
+///
+//////////////////////////////////////////////////////////////////////
+void GPSInterface::disableNTPForGPSTime()
+{
+    if (!isNTPActive())
+        return;
+
+    DEBUGDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_SESSION,
+                "NTP is active; disabling for GPS time authority...");
+    if (!setNTPEnabled(false))
+    {
+        DEBUGDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_WARNING, "Failed to disable NTP.");
+        return;
+    }
+
+    m_NTPDisabledByGPS = true;
+
+    // SetNTP returns once the stop job is queued, and SetTime is rejected until timedated reports NTP inactive.
+    for (int i = 0; i < 10 && isNTPActive(); i++)
+        usleep(200000);
+
+    DEBUGDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_SESSION, "NTP disabled by GPS interface.");
+}
+
+//////////////////////////////////////////////////////////////////////
+///
+//////////////////////////////////////////////////////////////////////
+void GPSInterface::restoreNTPOnDisconnect()
+{
+    if (m_NTPDisabledByGPS)
+    {
+        DEBUGDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_SESSION,
+                    "Re-enabling NTP...");
+        if (setNTPEnabled(true))
+        {
+            m_NTPDisabledByGPS = false;
+            DEBUGDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_SESSION,
+                        "NTP re-enabled.");
+        }
+        else
+        {
+            DEBUGDEVICE(m_DefaultDevice->getDeviceName(), Logger::DBG_WARNING,
+                        "Failed to re-enable NTP.");
+        }
+    }
+}
+#endif
 
 
 //////////////////////////////////////////////////////////////////////

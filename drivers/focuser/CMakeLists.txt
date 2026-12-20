@@ -155,6 +155,16 @@ add_executable(indi_sestosenso2_focus ${sesto2_SRC})
 target_link_libraries(indi_sestosenso2_focus indidriver ${JSONLIB})
 install(TARGETS indi_sestosenso2_focus RUNTIME DESTINATION bin)
 
+# ############### Sesto Senso 3 Focuser ################
+SET(sesto3_SRC
+    sestosenso3.cpp
+    primalucacommandset.cpp
+)
+
+add_executable(indi_sestosenso3_focus ${sesto3_SRC})
+target_link_libraries(indi_sestosenso3_focus indidriver ${JSONLIB})
+install(TARGETS indi_sestosenso3_focus RUNTIME DESTINATION bin)
+
 # ############### Esatto Focuser ################
 SET(esatto_SRC
     esatto.cpp
@@ -229,10 +239,12 @@ install(TARGETS indi_pegasus_focuscube RUNTIME DESTINATION bin)
 
 # ############### Pegasus FocusCube3 Focuser ################
 SET(pegasusfocuscube3_SRC
-    pegasus_focuscube3.cpp)
+    pegasus_focuscube3.cpp
+    ${CMAKE_SOURCE_DIR}/drivers/auxiliary/pegasus_wifi.cpp)
 
 add_executable(indi_pegasus_focuscube3 ${pegasusfocuscube3_SRC})
 target_link_libraries(indi_pegasus_focuscube3 indidriver)
+target_include_directories(indi_pegasus_focuscube3 PRIVATE ${CMAKE_SOURCE_DIR}/drivers/auxiliary)
 install(TARGETS indi_pegasus_focuscube3 RUNTIME DESTINATION bin)
 
 # ############### Pegasus ProdigyMF Focuser ################
@@ -405,5 +417,22 @@ SET(alpaca_focuser_SRC
     indi_alpaca_focuser.cpp)
 
 add_executable(indi_alpaca_focuser ${alpaca_focuser_SRC})
-target_link_libraries(indi_alpaca_focuser indidriver)
+target_link_libraries(indi_alpaca_focuser indidriver ${HTTPLIB_LIBRARY})
 install(TARGETS indi_alpaca_focuser RUNTIME DESTINATION bin)
+
+# ############### Askar WAF Focuser ################
+SET(askar_waf_SRC
+    askar_waf.cpp)
+
+add_executable(indi_askar_waf_focus ${askar_waf_SRC})
+target_link_libraries(indi_askar_waf_focus indidriver)
+install(TARGETS indi_askar_waf_focus RUNTIME DESTINATION bin)
+
+# ############### IKun Focuser ################
+set(ikunfocuser_SRC
+    ikunfocuser.cpp
+    ikunfocuser_protocol.cpp)
+
+add_executable(indi_ikun_focuser ${ikunfocuser_SRC})
+target_link_libraries(indi_ikun_focuser indidriver)
+install(TARGETS indi_ikun_focuser RUNTIME DESTINATION bin)

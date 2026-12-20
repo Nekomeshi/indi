@@ -6,6 +6,7 @@
         Thomas Olson, Copyright (C) 2019
         Karl Rees, Copyright (C) 2019-2023
         Martin Ruiz, Copyright (C) 2023
+        Daniel Karnaukh, Copyright (C) 2026
 
     Based on IEQPro driver.
 
@@ -243,7 +244,7 @@ void set_pmc8_simulation(bool enable)
 
 void set_pmc8_device(const char *name)
 {
-    strncpy(pmc8_device, name, MAXINDIDEVICE);
+    snprintf(pmc8_device, MAXINDIDEVICE, "%s", name);
 }
 
 void set_pmc8_location(double latitude, double longitude)
@@ -452,7 +453,7 @@ bool get_pmc8_model(int fd, FirmwareInfo *info)
             {
                 //locate P9 code in response
                 char num_str[3] = {0};
-                strncat(num_str, response + 20, 2);
+                snprintf(num_str, sizeof(num_str), "%.2s", response + 20);
                 int p9 = (int)strtol(num_str, nullptr, 10);
 
                 // Set mount type based on P9 code
@@ -602,8 +603,7 @@ bool get_pmc8_move_rate_axis(int fd, PMC8_AXIS axis, double &rate)
 
     char num_str[16] = {0};
 
-    strcpy(num_str, "0X");
-    strncat(num_str, response + 5, 6);
+    snprintf(num_str, sizeof(num_str), "0X%.6s", response + 5);
 
     int mrate = (int)strtol(num_str, nullptr, 0);
 
@@ -658,7 +658,7 @@ bool get_pmc8_direction_axis(int fd, PMC8_AXIS axis, int &dir)
 
     char num_str[16] = {0};
 
-    strncat(num_str, response + 5, 2);
+    snprintf(num_str, sizeof(num_str), "%.2s", response + 5);
 
     dir = (int)strtol(num_str, nullptr, 0);
 
@@ -837,8 +837,7 @@ bool get_pmc8_track_rate(int fd, double &rate)
 
     char num_str[16] = {0};
 
-    strcpy(num_str, "0X");
-    strncat(num_str, response + 4, 4);
+    snprintf(num_str, sizeof(num_str), "0X%.4s", response + 4);
 
     int mrate = (int)strtol(num_str, nullptr, 0);
     convert_precise_motor_to_rate(mrate, &rate);
@@ -1264,8 +1263,7 @@ bool get_pmc8_guide_rate(int fd, PMC8_AXIS axis, double &rate)
 
     char num_str[16] = {0};
 
-    strcpy(num_str, "0X");
-    strncat(num_str, response + 5, 2);
+    snprintf(num_str, sizeof(num_str), "0X%.2s", response + 5);
     int tint = strtol(num_str, nullptr, 0);
 
     rate = ((double)tint) / 100;
@@ -1875,8 +1873,7 @@ bool get_pmc8_position_axis(int fd, PMC8_AXIS axis, int &point)
 
     char num_str[16] = {0};
 
-    strcpy(num_str, "0X");
-    strncat(num_str, response + 5, 6);
+    snprintf(num_str, sizeof(num_str), "0X%.6s", response + 5);
 
     point = (int)strtol(num_str, nullptr, 0);
 
@@ -2083,6 +2080,26 @@ INDI::Telescope::TelescopePierSide destSideOfPier(double ra, double dec)
     }
 }
 
+INDI::Telescope::TelescopePierSide currentSideOfPier(int decCounts)
+{
+    // Northern hemisphere
+    if (pmc8_east_dir)
+    {
+        if (decCounts > 0)
+            return INDI::Telescope::PIER_WEST;
+        else
+            return INDI::Telescope::PIER_EAST;
+    }
+    // Southern hemisphere
+    else
+    {
+        if (decCounts >= 0)
+            return INDI::Telescope::PIER_EAST;
+        else
+            return INDI::Telescope::PIER_WEST;
+    }
+}
+
 bool sync_pmc8(int fd, double ra, double dec)
 {
     bool rc;
@@ -2175,7 +2192,7 @@ bool set_pmc8_radec(int fd, double ra, double dec)
     return true;
 }
 
-bool get_pmc8_coords(int fd, double &ra, double &dec)
+bool get_pmc8_coords(int fd, double &ra, double &dec, INDI::Telescope::TelescopePierSide &sop)
 {
     int racounts, deccounts;
     bool rc;
@@ -2184,8 +2201,6 @@ bool get_pmc8_coords(int fd, double &ra, double &dec)
     {
         // sortof silly but convert simulated RA/DEC to counts so we can then convert
         // back to RA/DEC to test that conversion code
-        INDI::Telescope::TelescopePierSide sop;
-
         sop = destSideOfPier(simPMC8Data.ra, simPMC8Data.dec);
 
         rc = convert_ra_to_motor(simPMC8Data.ra, sop, &racounts);
@@ -2201,6 +2216,8 @@ bool get_pmc8_coords(int fd, double &ra, double &dec)
     else
     {
         rc = get_pmc8_position(fd, racounts, deccounts);
+        if (rc)
+            sop = currentSideOfPier(deccounts);
     }
 
     if (!rc)

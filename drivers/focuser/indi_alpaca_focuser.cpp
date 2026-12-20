@@ -1,6 +1,6 @@
 /*
     INDI alpaca Focuser Driver
-    
+
     Copyright (C) 2024 Gord Tulloch
 
     This library is free software; you can redistribute it and/or
@@ -29,13 +29,11 @@ AlpacaFocuser::AlpacaFocuser()
 {
     setVersion(1, 0);
     FI::SetCapability(FOCUSER_CAN_ABS_MOVE | FOCUSER_CAN_ABORT);
-    
-    tcpConnection = new Connection::TCP(this);
+    setSupportedConnections(CONNECTION_TCP);
 }
 
 AlpacaFocuser::~AlpacaFocuser()
 {
-    delete tcpConnection;
 }
 
 const char *AlpacaFocuser::getDefaultName()
@@ -48,11 +46,12 @@ bool AlpacaFocuser::initProperties()
     INDI::Focuser::initProperties();
 
     // Use built-in TCP connection with default alpaca.local:32323
-    setActiveConnection(tcpConnection);
     tcpConnection->setDefaultHost("alpaca.local");
     tcpConnection->setDefaultPort(32323);
-    tcpConnection->registerHandshake([&]() { return Handshake(); });
-    registerConnection(tcpConnection);
+    tcpConnection->registerHandshake([&]()
+    {
+        return Handshake();
+    });
 
     // Device information
     DeviceInfoTP[DESCRIPTION].fill("DESCRIPTION", "Description", "");
@@ -64,6 +63,12 @@ bool AlpacaFocuser::initProperties()
     // Temperature monitoring (read-only)
     TemperatureNP[0].fill("TEMPERATURE", "Temperature (°C)", "%.2f", -50, 100, 0, 0);
     TemperatureNP.fill(getDeviceName(), "FOCUS_TEMPERATURE", "Temperature", MAIN_CONTROL_TAB, IP_RO, 60, IPS_IDLE);
+
+    // Temperature compensation switch (only defined if the device supports it)
+    TempCompSP[TEMP_COMP_ENABLE].fill("TEMP_COMP_ENABLE", "Enable", ISS_OFF);
+    TempCompSP[TEMP_COMP_DISABLE].fill("TEMP_COMP_DISABLE", "Disable", ISS_ON);
+    TempCompSP.fill(getDeviceName(), "FOCUS_TEMP_COMP", "Temp. Compensation", MAIN_CONTROL_TAB, IP_RW, ISR_1OFMANY, 60,
+                     IPS_IDLE);
 
     addDebugControl();
     setDefaultPollingPeriod(500); // Poll every 500ms
@@ -79,11 +84,15 @@ bool AlpacaFocuser::updateProperties()
     {
         defineProperty(DeviceInfoTP);
         defineProperty(TemperatureNP);
+
+        if (m_TempCompAvailable)
+            defineProperty(TempCompSP);
     }
     else
     {
         deleteProperty(DeviceInfoTP);
         deleteProperty(TemperatureNP);
+        deleteProperty(TempCompSP);
     }
 
     return true;
@@ -233,6 +242,21 @@ bool AlpacaFocuser::setupFocuser()
         }
     }
 
+    // Check if temperature compensation is available
+    if (sendAlpacaGET("/tempcompavailable", response) && response.contains("Value"))
+    {
+        m_TempCompAvailable = response["Value"].get<bool>();
+        LOGF_INFO("Temperature compensation available: %s", m_TempCompAvailable ? "yes" : "no");
+
+        if (m_TempCompAvailable && sendAlpacaGET("/tempcomp", response) && response.contains("Value"))
+        {
+            bool tempComp = response["Value"].get<bool>();
+            TempCompSP.reset();
+            TempCompSP[tempComp ? TEMP_COMP_ENABLE : TEMP_COMP_DISABLE].setState(ISS_ON);
+            TempCompSP.setState(IPS_OK);
+        }
+    }
+
     return true;
 }
 
@@ -241,7 +265,7 @@ IPState AlpacaFocuser::MoveAbsFocuser(uint32_t targetTicks)
     // Validate range
     if (targetTicks > FocusMaxPosNP[0].getValue())
     {
-        LOGF_ERROR("Target position %u exceeds maximum %u", targetTicks, 
+        LOGF_ERROR("Target position %u exceeds maximum %u", targetTicks,
                    static_cast<uint32_t>(FocusMaxPosNP[0].getValue()));
         return IPS_ALERT;
     }
@@ -250,7 +274,7 @@ IPState AlpacaFocuser::MoveAbsFocuser(uint32_t targetTicks)
 
     nlohmann::json response;
     std::string data = "Position=" + std::to_string(targetTicks);
-    
+
     if (!sendAlpacaPUT("/move", data, response))
     {
         LOGF_ERROR("Failed to move to position %u", targetTicks);
@@ -263,8 +287,8 @@ IPState AlpacaFocuser::MoveAbsFocuser(uint32_t targetTicks)
         int errorNum = response["ErrorNumber"].get<int>();
         if (errorNum != 0)
         {
-            std::string errorMsg = response.contains("ErrorMessage") ? 
-                                 response["ErrorMessage"].get<std::string>() : "Unknown error";
+            std::string errorMsg = response.contains("ErrorMessage") ?
+                                   response["ErrorMessage"].get<std::string>() : "Unknown error";
             LOGF_ERROR("Error moving focuser: %d - %s", errorNum, errorMsg.c_str());
             return IPS_ALERT;
         }
@@ -272,7 +296,7 @@ IPState AlpacaFocuser::MoveAbsFocuser(uint32_t targetTicks)
 
     m_TargetPosition = targetTicks;
     m_Moving = true;
-    
+
     return IPS_BUSY;
 }
 
@@ -281,7 +305,7 @@ bool AlpacaFocuser::AbortFocuser()
     LOG_INFO("Aborting focuser movement");
 
     nlohmann::json response;
-    
+
     if (!sendAlpacaPUT("/halt", "", response))
     {
         LOG_ERROR("Failed to halt focuser");
@@ -291,7 +315,7 @@ bool AlpacaFocuser::AbortFocuser()
     m_Moving = false;
     FocusAbsPosNP.setState(IPS_IDLE);
     FocusAbsPosNP.apply();
-    
+
     LOG_INFO("Focuser movement halted");
     return true;
 }
@@ -313,16 +337,30 @@ void AlpacaFocuser::TimerHit()
         }
     }
 
+    // Update temperature compensation state
+    if (m_TempCompAvailable && sendAlpacaGET("/tempcomp", response) && response.contains("Value"))
+    {
+        bool tempComp = response["Value"].get<bool>();
+        int activeIndex = tempComp ? TEMP_COMP_ENABLE : TEMP_COMP_DISABLE;
+        if (TempCompSP[activeIndex].getState() != ISS_ON)
+        {
+            TempCompSP.reset();
+            TempCompSP[activeIndex].setState(ISS_ON);
+            TempCompSP.setState(IPS_OK);
+            TempCompSP.apply();
+        }
+    }
+
     // Check if moving
     if (m_Moving)
     {
         bool moving = isMoving();
-        
+
         if (!moving)
         {
             // Movement completed
             m_Moving = false;
-            
+
             // Update current position
             int currentPos = getPosition();
             if (currentPos >= 0)
@@ -330,7 +368,7 @@ void AlpacaFocuser::TimerHit()
                 FocusAbsPosNP[0].setValue(currentPos);
                 FocusAbsPosNP.setState(IPS_OK);
                 FocusAbsPosNP.apply();
-                
+
                 LOGF_INFO("Focuser reached position: %d", currentPos);
             }
         }
@@ -352,7 +390,7 @@ void AlpacaFocuser::TimerHit()
 bool AlpacaFocuser::isMoving()
 {
     nlohmann::json response;
-    
+
     if (!sendAlpacaGET("/ismoving", response))
     {
         return false;
@@ -369,7 +407,7 @@ bool AlpacaFocuser::isMoving()
 int AlpacaFocuser::getPosition()
 {
     nlohmann::json response;
-    
+
     if (!sendAlpacaGET("/position", response))
     {
         return -1;
@@ -381,6 +419,37 @@ int AlpacaFocuser::getPosition()
     }
 
     return -1;
+}
+
+bool AlpacaFocuser::ISNewSwitch(const char *dev, const char *name, ISState *states, char *names[], int n)
+{
+    if (dev != nullptr && strcmp(dev, getDeviceName()) == 0)
+    {
+        if (TempCompSP.isNameMatch(name))
+        {
+            TempCompSP.update(states, names, n);
+
+            bool enable = TempCompSP[TEMP_COMP_ENABLE].getState() == ISS_ON;
+
+            nlohmann::json response;
+            std::string data = std::string("TempComp=") + (enable ? "true" : "false");
+
+            if (!sendAlpacaPUT("/tempcomp", data, response))
+            {
+                LOG_ERROR("Failed to set temperature compensation");
+                TempCompSP.setState(IPS_ALERT);
+                TempCompSP.apply();
+                return false;
+            }
+
+            LOGF_INFO("Temperature compensation %s", enable ? "enabled" : "disabled");
+            TempCompSP.setState(IPS_OK);
+            TempCompSP.apply();
+            return true;
+        }
+    }
+
+    return INDI::Focuser::ISNewSwitch(dev, name, states, names, n);
 }
 
 bool AlpacaFocuser::ISNewText(const char *dev, const char *name, char *texts[], char *names[], int n)
@@ -399,11 +468,11 @@ bool AlpacaFocuser::sendAlpacaGET(const std::string &endpoint, nlohmann::json &r
         return false;
 
     std::string url = "/api/v1/focuser/" + std::to_string(m_DeviceNumber) + endpoint;
-    
+
     LOGF_DEBUG("GET %s", url.c_str());
-    
+
     auto res = m_AlpacaClient->Get(url.c_str());
-    
+
     if (!res)
     {
         LOGF_ERROR("HTTP GET failed for %s", url.c_str());
@@ -419,20 +488,20 @@ bool AlpacaFocuser::sendAlpacaGET(const std::string &endpoint, nlohmann::json &r
     try
     {
         response = nlohmann::json::parse(res->body);
-        
+
         // Check for Alpaca errors
         if (response.contains("ErrorNumber"))
         {
             int errorNum = response["ErrorNumber"].get<int>();
             if (errorNum != 0)
             {
-                std::string errorMsg = response.contains("ErrorMessage") ? 
-                                     response["ErrorMessage"].get<std::string>() : "Unknown error";
+                std::string errorMsg = response.contains("ErrorMessage") ?
+                                       response["ErrorMessage"].get<std::string>() : "Unknown error";
                 LOGF_WARN("Alpaca error %d: %s", errorNum, errorMsg.c_str());
                 return false;
             }
         }
-        
+
         return true;
     }
     catch (const nlohmann::json::exception &e)
@@ -448,18 +517,18 @@ bool AlpacaFocuser::sendAlpacaPUT(const std::string &endpoint, const std::string
         return false;
 
     std::string url = "/api/v1/focuser/" + std::to_string(m_DeviceNumber) + endpoint;
-    
+
     // Add client info to data
     std::string fullData = data;
     if (!fullData.empty())
         fullData += "&";
     fullData += "ClientID=" + std::to_string(m_ClientID);
     fullData += "&ClientTransactionID=" + std::to_string(++m_TransactionID);
-    
+
     LOGF_DEBUG("PUT %s: %s", url.c_str(), fullData.c_str());
-    
+
     auto res = m_AlpacaClient->Put(url.c_str(), fullData, "application/x-www-form-urlencoded");
-    
+
     if (!res)
     {
         LOGF_ERROR("HTTP PUT failed for %s", url.c_str());
@@ -475,20 +544,20 @@ bool AlpacaFocuser::sendAlpacaPUT(const std::string &endpoint, const std::string
     try
     {
         response = nlohmann::json::parse(res->body);
-        
+
         // Check for Alpaca errors
         if (response.contains("ErrorNumber"))
         {
             int errorNum = response["ErrorNumber"].get<int>();
             if (errorNum != 0)
             {
-                std::string errorMsg = response.contains("ErrorMessage") ? 
-                                     response["ErrorMessage"].get<std::string>() : "Unknown error";
+                std::string errorMsg = response.contains("ErrorMessage") ?
+                                       response["ErrorMessage"].get<std::string>() : "Unknown error";
                 LOGF_WARN("Alpaca error %d: %s", errorNum, errorMsg.c_str());
                 return false;
             }
         }
-        
+
         return true;
     }
     catch (const nlohmann::json::exception &e)

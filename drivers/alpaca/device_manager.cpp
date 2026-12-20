@@ -26,9 +26,12 @@
 #include "bridges/device_bridge.h"
 #include "bridges/telescope_bridge.h"
 #include "bridges/camera_bridge.h"
+#include "bridges/focuser_bridge.h"
 #include "alpaca_client.h"
 #include "indilogger.h"
+#include "indiapi.h"
 
+#include <algorithm>
 #include <cstring>
 #include <sstream>
 
@@ -98,68 +101,67 @@ void DeviceManager::addDevice(INDI::BaseDevice device)
 
     // Check if device already exists
     if (m_Devices.find(deviceName) != m_Devices.end())
-    {
         DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Device %s already exists, updating", deviceName);
-        m_Devices[deviceName] = device;
 
-        // Check if we need to create a bridge for this device
-        if (m_DeviceNumberMap.find(deviceName) == m_DeviceNumberMap.end())
-        {
-            // Check if device is ready (has non-zero interface)
-            uint32_t interface = device.getDriverInterface();
-            if (interface > 0)
-            {
-                // Create bridge for device
-                int deviceNumber = m_NextDeviceNumber++;
-                auto bridge = createBridge(device, deviceNumber);
-                if (bridge)
-                {
-                    m_Bridges[deviceNumber] = std::move(bridge);
-                    m_DeviceNumberMap[deviceName] = deviceNumber;
-                    DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Created bridge for device %s with number %d", deviceName,
-                                 deviceNumber);
-                }
-                else
-                {
-                    DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_ERROR, "Failed to create bridge for device %s", deviceName);
-                }
-            }
-            else
-            {
-                DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_DEBUG,
-                             "Device %s not ready yet (interface = 0), waiting for driver info", deviceName);
-            }
-        }
-        return;
-    }
-
-    // Add device to map
     m_Devices[deviceName] = device;
+
+    createBridgeIfReady(device);
+}
+
+void DeviceManager::createBridgeIfReady(INDI::BaseDevice device)
+{
+    const char *deviceName = device.getDeviceName();
 
     // Check if device is ready (has non-zero interface)
     uint32_t interface = device.getDriverInterface();
-    if (interface > 0)
-    {
-        // Create bridge for device
-        int deviceNumber = m_NextDeviceNumber++;
-        auto bridge = createBridge(device, deviceNumber);
-        if (bridge)
-        {
-            m_Bridges[deviceNumber] = std::move(bridge);
-            m_DeviceNumberMap[deviceName] = deviceNumber;
-            DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Created bridge for device %s with number %d", deviceName,
-                         deviceNumber);
-        }
-        else
-        {
-            DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_ERROR, "Failed to create bridge for device %s", deviceName);
-        }
-    }
-    else
+    if (interface == 0)
     {
         DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_DEBUG,
                      "Device %s not ready yet (interface = 0), waiting for driver info", deviceName);
+        return;
     }
+
+    std::vector<std::string> deviceTypes = getAlpacaDeviceTypes(interface);
+    if (deviceTypes.empty())
+    {
+        DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_WARNING, "Unsupported device interface: %u for device %s", interface,
+                     deviceName);
+        return;
+    }
+
+    // One Alpaca device per supported interface. A driver may add an interface later, e.g. once it
+    // knows the hardware has a focuser, so only the types without a bridge yet are created here.
+    std::vector<BridgeKey> &deviceKeys = m_DeviceNumberMap[deviceName];
+    for (const auto &deviceType : deviceTypes)
+    {
+        bool hasBridge = std::any_of(deviceKeys.begin(), deviceKeys.end(), [&deviceType](const BridgeKey & key)
+        {
+            return key.first == deviceType;
+        });
+        if (hasBridge)
+            continue;
+
+        // Alpaca numbers devices from 0 within each device type, use the lowest free number
+        int deviceNumber = 0;
+        while (m_Bridges.find({deviceType, deviceNumber}) != m_Bridges.end())
+            deviceNumber++;
+
+        auto bridge = createBridge(device, deviceType, deviceNumber);
+        if (!bridge)
+        {
+            DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_ERROR, "Failed to create %s bridge for device %s",
+                         deviceType.c_str(), deviceName);
+            continue;
+        }
+
+        m_Bridges[ {deviceType, deviceNumber}] = std::move(bridge);
+        deviceKeys.push_back({deviceType, deviceNumber});
+        DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Created %s bridge for device %s with number %d",
+                     deviceType.c_str(), deviceName, deviceNumber);
+    }
+
+    if (deviceKeys.empty())
+        m_DeviceNumberMap.erase(deviceName);
 }
 
 void DeviceManager::removeDevice(INDI::BaseDevice device)
@@ -177,13 +179,15 @@ void DeviceManager::removeDevice(INDI::BaseDevice device)
         return;
     }
 
-    // Remove bridge
-    int deviceNumber = it->second;
-    m_Bridges.erase(deviceNumber);
+    // Remove every bridge of the device
+    for (const auto &key : it->second)
+    {
+        m_Bridges.erase(key);
+        DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Removed %s device %s with number %d", key.first.c_str(),
+                     deviceName, key.second);
+    }
     m_DeviceNumberMap.erase(it);
     m_Devices.erase(deviceName);
-
-    DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Removed device %s with number %d", deviceName, deviceNumber);
 }
 
 void DeviceManager::updateDeviceProperty(INDI::Property property)
@@ -197,44 +201,13 @@ void DeviceManager::updateDeviceProperty(INDI::Property property)
     // Check if this is a DRIVER_INFO property update
     if (strcmp(property.getName(), "DRIVER_INFO") == 0)
     {
-        // Check if we already have a bridge for this device
-        if (m_DeviceNumberMap.find(deviceName) == m_DeviceNumberMap.end())
-        {
-            // Get the device
-            auto deviceIt = m_Devices.find(deviceName);
-            if (deviceIt != m_Devices.end())
-            {
-                // Check if device is ready (has non-zero interface)
-                uint32_t interface = deviceIt->second.getDriverInterface();
-                if (interface > 0)
-                {
-                    // Create bridge for device
-                    int deviceNumber = m_NextDeviceNumber++;
-                    auto bridge = createBridge(deviceIt->second, deviceNumber);
-                    if (bridge)
-                    {
-                        m_Bridges[deviceNumber] = std::move(bridge);
-                        m_DeviceNumberMap[deviceName] = deviceNumber;
-                        DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION,
-                                     "Created bridge for device %s with number %d after DRIVER_INFO update", deviceName,
-                                     deviceNumber);
-                    }
-                    else
-                    {
-                        DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_ERROR,
-                                     "Failed to create bridge for device %s after DRIVER_INFO update", deviceName);
-                    }
-                }
-                else
-                {
-                    DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_DEBUG,
-                                 "Device %s still not ready after DRIVER_INFO update (interface = 0)", deviceName);
-                }
-            }
-        }
+        // The driver interface may only be known now
+        auto deviceIt = m_Devices.find(deviceName);
+        if (deviceIt != m_Devices.end())
+            createBridgeIfReady(deviceIt->second);
     }
 
-    // Find device number
+    // Find device bridge
     auto it = m_DeviceNumberMap.find(deviceName);
     if (it == m_DeviceNumberMap.end())
     {
@@ -242,42 +215,61 @@ void DeviceManager::updateDeviceProperty(INDI::Property property)
         return;
     }
 
-    // Update bridge
-    int deviceNumber = it->second;
-    auto bridgeIt = m_Bridges.find(deviceNumber);
-    if (bridgeIt != m_Bridges.end())
+    // Update every bridge of the device
+    for (const auto &key : it->second)
     {
-        bridgeIt->second->updateProperty(property);
+        auto bridgeIt = m_Bridges.find(key);
+        if (bridgeIt != m_Bridges.end())
+            bridgeIt->second->updateProperty(property);
     }
 }
 
-std::unique_ptr<IDeviceBridge> DeviceManager::createBridge(INDI::BaseDevice device, int deviceNumber)
+std::vector<std::string> DeviceManager::getAlpacaDeviceTypes(uint32_t interface)
 {
-    // Check device interface to determine type
-    uint32_t interface = device.getDriverInterface();
+    std::vector<std::string> deviceTypes;
 
-    // Create appropriate bridge based on interface
     if (interface & INDI::BaseDevice::TELESCOPE_INTERFACE)
+        deviceTypes.push_back("telescope");
+    if (interface & INDI::BaseDevice::CCD_INTERFACE)
+        deviceTypes.push_back("camera");
+    if (interface & INDI::BaseDevice::FOCUSER_INTERFACE)
+        deviceTypes.push_back("focuser");
+    // Add more device types here as they are implemented
+    // if (interface & INDI::BaseDevice::DOME_INTERFACE)
+    //     deviceTypes.push_back("dome");
+
+    return deviceTypes;
+}
+
+std::unique_ptr<IDeviceBridge> DeviceManager::createBridge(INDI::BaseDevice device, const std::string &deviceType,
+        int deviceNumber)
+{
+    // Create appropriate bridge based on the Alpaca device type
+    if (deviceType == "telescope")
     {
         DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Creating telescope bridge for device %s",
                      device.getDeviceName());
         return std::make_unique<TelescopeBridge>(device, deviceNumber);
     }
-    else if (interface & INDI::BaseDevice::CCD_INTERFACE)
+    else if (deviceType == "camera")
     {
         DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Creating camera bridge for device %s",
                      device.getDeviceName());
         return std::make_unique<CameraBridge>(device, deviceNumber);
     }
+    else if (deviceType == "focuser")
+    {
+        DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Creating focuser bridge for device %s",
+                     device.getDeviceName());
+        return std::make_unique<FocuserBridge>(device, deviceNumber);
+    }
     // Add more device types here as they are implemented
-    // else if (interface & INDI::BaseDevice::DOME_INTERFACE)
+    // else if (deviceType == "dome")
     // {
     //     DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_SESSION, "Creating dome bridge for device %s", device.getDeviceName());
     //     return std::make_unique<DomeBridge>(device, deviceNumber);
     // }
 
-    DEBUGFDEVICE("INDI Alpaca Server", INDI::Logger::DBG_WARNING, "Unsupported device interface: %u for device %s", interface,
-                 device.getDeviceName());
     return nullptr;
 }
 
@@ -392,8 +384,8 @@ void DeviceManager::routeRequest(int deviceNumber, const std::string &deviceType
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
 
-    // Find bridge for device number
-    auto it = m_Bridges.find(deviceNumber);
+    // Find bridge for device type and number
+    auto it = m_Bridges.find({deviceType, deviceNumber});
     if (it == m_Bridges.end())
     {
         json response =
@@ -405,21 +397,6 @@ void DeviceManager::routeRequest(int deviceNumber, const std::string &deviceType
         };
         res.set_content(response.dump(), "application/json");
         res.status = 404; // Not Found
-        return;
-    }
-
-    // Check if device type matches
-    if (it->second->getDeviceType() != deviceType)
-    {
-        json response =
-        {
-            {"ClientTransactionID", clientTransactionID},
-            {"ServerTransactionID", serverTransactionID},
-            {"ErrorNumber", 1004},
-            {"ErrorMessage", "Device type mismatch"}
-        };
-        res.set_content(response.dump(), "application/json");
-        res.status = 400; // Bad Request
         return;
     }
 
@@ -659,23 +636,14 @@ void DeviceManager::handleSetupRequest(const httplib::Request &req, httplib::Res
             return;
         }
 
-        // Find bridge for device number
+        // Find bridge for device type and number
         std::lock_guard<std::mutex> lock(m_Mutex);
-        auto it = m_Bridges.find(deviceNumber);
+        auto it = m_Bridges.find({deviceType, deviceNumber});
         if (it == m_Bridges.end())
         {
             res.set_content("<html><body><h1>Device Not Found</h1><p>The requested device was not found</p></body></html>",
                             "text/html");
             res.status = 404; // Not Found
-            return;
-        }
-
-        // Check if device type matches
-        if (it->second->getDeviceType() != deviceType)
-        {
-            res.set_content("<html><body><h1>Device Type Mismatch</h1><p>The requested device type does not match the device</p></body></html>",
-                            "text/html");
-            res.status = 400; // Bad Request
             return;
         }
 
@@ -743,10 +711,19 @@ void DeviceManager::handleManagementRequest(const std::string &endpoint,
     }
     else if (endpoint == "v1/description")
     {
-        // Return server description
+        // Return server description, an AlpacaDescriptionResponse whose Value is an object
+        // (ASCOM Alpaca Management API, GET /management/v1/description)
         json response =
         {
-            {"Value", "INDI Alpaca Server"},
+            {
+                "Value",
+                {
+                    {"ServerName", "INDI Alpaca Server"},
+                    {"Manufacturer", "INDI"},
+                    {"ManufacturerVersion", INDI_VERSION},
+                    {"Location", ""}
+                }
+            },
             {"ClientTransactionID", clientTransactionID},
             {"ServerTransactionID", serverTransactionID},
             {"ErrorNumber", 0},

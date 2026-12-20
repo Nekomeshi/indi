@@ -48,6 +48,8 @@ class EFA : public INDI::Focuser
             MTR_GOTO_OVER = 0x13,
             MTR_SLEWLIMITMAX = 0x1B,
             MTR_SLEWLIMITGETMAX = 0x1D,
+            // Not a speed setting: these MOVE the motor positive/negative at speed 0x00 (stop) to 0x09
+            // until the slew limit is reached (PlaneWave EFA protocol). Never send them to query anything.
             MTR_PMSLEW_RATE = 0x24,
             MTR_NMSLEW_RATE = 0x25,
             TEMP_GET = 0x26,
@@ -93,17 +95,20 @@ class EFA : public INDI::Focuser
         bool readFanState();
         bool readCalibrationState();
         bool readMaxSlewLimit();
+        bool readApproachDirection();
+        bool readStopDetect();
 
         ///////////////////////////////////////////////////////////////////////////////////
         /// Set functions
         ///////////////////////////////////////////////////////////////////////////////////
         bool setFanEnabled(bool enabled);
         bool setCalibrationEnabled(bool enabled);
+        bool setApproachDirection(uint8_t direction);
+        bool setStopDetect(bool enabled);
 
         ///////////////////////////////////////////////////////////////////////////////
         /// Communication Functions
         ///////////////////////////////////////////////////////////////////////////////
-        //bool readResponse(uint8_t * res, uint32_t res_len, int *nbytes_read);
         int readByte(int fd, uint8_t *buf, int timeout, int *nbytes_read);
         int readBytes(int fd, uint8_t *buf, int nbytes, int timeout, int *nbytes_read);
         int writeBytes(int fd, const uint8_t *buf, int nbytes, int *nbytes_written);
@@ -116,6 +121,8 @@ class EFA : public INDI::Focuser
         /// Misc
         ///////////////////////////////////////////////////////////////////////////////////
         void getStartupValues();
+        // Recalculate the position in microns from the encoder position; send it to clients if it changed.
+        void updateMicronPosition(bool notify = true);
         double calculateTemperature(uint8_t byte2, uint8_t byte3);
         bool validateLengths(const uint8_t *cmd, uint32_t len);
         uint8_t calculateCheckSum(const uint8_t *cmd, uint32_t len);
@@ -127,12 +134,10 @@ class EFA : public INDI::Focuser
 
         // Focuser Information
         INDI::PropertyText InfoTP {1};
-        // IText InfoT[1] {};
         enum
         {
             INFO_VERSION
         };
-
 
         // FAN State
         INDI::PropertySwitch FanStateSP {2};
@@ -153,7 +158,6 @@ class EFA : public INDI::Focuser
 
         // Fan Control Parameters
         INDI::PropertyNumber FanControlNP {3};
-        // INumber FanControlN[3];
         enum
         {
             FAN_MAX_ABSOLUTE,
@@ -176,6 +180,22 @@ class EFA : public INDI::Focuser
             CALIBRATION_OFF
         };
 
+        // Approach Direction for consistent backlash compensation
+        INDI::PropertySwitch ApproachDirectionSP {2};
+        enum
+        {
+            APPROACH_POSITIVE,
+            APPROACH_NEGATIVE
+        };
+
+        // Stop Detection (end-of-travel limit switch detection)
+        INDI::PropertySwitch StopDetectSP {2};
+        enum
+        {
+            STOP_DETECT_ON,
+            STOP_DETECT_OFF
+        };
+
         // Read Only Temperature Reporting
         INDI::PropertyNumber TemperatureNP {2};
         enum
@@ -184,10 +204,16 @@ class EFA : public INDI::Focuser
             TEMPERATURE_AMBIENT
         };
 
+        // Encoder steps per micron of focuser travel. It differs per focuser model and the EFA cannot report it.
+        INDI::PropertyNumber StepsPerMicronNP {1};
+
+        // Read Only position in microns (encoder position / steps per micron)
+        INDI::PropertyNumber MicronPositionNP {1};
+
         /////////////////////////////////////////////////////////////////////////////
         /// Private variables
         /////////////////////////////////////////////////////////////////////////////
-        double m_LastTemperature[2];
+        double m_LastTemperature[2] {0, 0};
         double m_LastPosition {0};
 
         bool IN_TIMER = false;
@@ -199,10 +225,14 @@ class EFA : public INDI::Focuser
         static const uint8_t DRIVER_SOM { 0x3B };
         // Temperature Reporting threshold
         static constexpr double TEMPERATURE_THRESHOLD { 0.05 };
+        // Invalid temperature sentinel value returned by hardware (0x7F, 0x7F)
+        static constexpr double TEMPERATURE_INVALID { -100.0 };
 
         static constexpr const uint8_t DRIVER_LEN {9};
         // Wait up to a maximum of 3 seconds for serial input
         static constexpr const uint8_t DRIVER_TIMEOUT {3};
+        // PlaneWave EFA protocol: 115134.42 encoder counts = 1 mm of focuser travel (Hedrick focuser)
+        static constexpr double DEFAULT_STEPS_PER_MICRON { 115.134 };
         // Fan Control
         static constexpr const char *FAN_TAB = "Fan";
 };

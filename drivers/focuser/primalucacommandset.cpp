@@ -26,6 +26,7 @@
 #include <cstring>
 #include <memory>
 #include <algorithm>
+#include <limits>
 #include <regex>
 
 #include <assert.h>
@@ -39,6 +40,28 @@
 
 namespace PrimalucaLabs
 {
+
+// The motor is still moving if BUSY=1 or MST is not yet "stop". The firmware can
+// report BUSY=0 while MST is still "dec", e.g. the Esatto braking at the end of a move.
+static bool isMotorBusy(const json &status)
+{
+    if (!status.is_object())
+        return false;
+
+    std::string mst;
+    if (status.contains("MST") && status["MST"].is_string())
+        status["MST"].get_to(mst);
+
+    const bool busy = status.contains("BUSY") && status["BUSY"] == 1;
+    return busy || (!mst.empty() && mst != "stop");
+}
+
+// CAL_STATUS is "stop" when idle. While calibrating the Arco reports "exec", the Esatto
+// the name of the running phase, e.g. "ManageCalibInMinPosWithSensorAct".
+static bool isCalibrationRunning(const std::string &status)
+{
+    return !status.empty() && status != "stop";
+}
 
 std::vector<std::string> split(const std::string &input, const std::string &regex)
 {
@@ -77,11 +100,12 @@ bool Communication::sendRequest(const json &command, json *response)
     do
     {
         memset(read_buf, 0, sizeof(read_buf));
-        if ( (tty_rc = tty_read_section(m_PortFD, read_buf, DRIVER_STOP_CHAR, DRIVER_TIMEOUT, &nbytes_read)) != TTY_OK)
+        if ( (tty_rc = tty_nread_section(m_PortFD, read_buf, sizeof(read_buf) - 1, DRIVER_STOP_CHAR, DRIVER_TIMEOUT,
+                                         &nbytes_read)) != TTY_OK)
         {
             char errorMessage[MAXRBUF] = {0};
             tty_error_msg(tty_rc, errorMessage, MAXRBUF);
-            LOGF_ERROR("Serial write error: %s", errorMessage);
+            LOGF_ERROR("Serial read error: %s", errorMessage);
             return false;
         }
     }
@@ -113,8 +137,7 @@ bool Communication::getStringAsDouble(NodeType type, const std::string &paramete
     std::string response;
     if (get(type, parameter, response))
     {
-        sscanf(response.c_str(), "%lf", &value);
-        return true;
+        return sscanf(response.c_str(), "%lf", &value) == 1;
     }
     return false;
 }
@@ -310,7 +333,27 @@ bool Focuser::isHallSensorDetected(bool &isDetected)
 *******************************************************************************************************/
 bool Focuser::getAbsolutePosition(uint32_t &position)
 {
-    return m_Communication->get(MOT_1, "ABS_POS", position);
+    // ABS_POS_STEP is the documented mechanical position (Protocol v4.0). ABS_POS is undocumented and
+    // appears to be the raw signed stepper driver register, which can go negative. Fall back to it only
+    // for older firmware that does not report ABS_POS_STEP.
+    constexpr int32_t INVALID_POSITION = std::numeric_limits<int32_t>::min();
+    int32_t steps = INVALID_POSITION;
+    if (m_Communication->get(MOT_1, "ABS_POS_STEP", steps) == false || steps == INVALID_POSITION)
+    {
+        steps = INVALID_POSITION;
+        if (m_Communication->get(MOT_1, "ABS_POS", steps) == false || steps == INVALID_POSITION)
+            return false;
+    }
+
+    if (steps < 0)
+    {
+        DEBUGFDEVICE(m_Communication->getDeviceName(), INDI::Logger::DBG_WARNING,
+                     "Ignoring invalid negative focuser position %d.", steps);
+        return false;
+    }
+
+    position = static_cast<uint32_t>(steps);
+    return true;
 }
 
 /******************************************************************************************************
@@ -382,7 +425,15 @@ bool Focuser::getFirmwareVersion(std::string &response)
     json versions;
     if (m_Communication->get(GENERIC_NODE, "SWVERS", versions))
     {
-        versions["SWAPP"].get_to(response);
+        try
+        {
+            versions["SWAPP"].get_to(response);
+        }
+        catch (json::exception &e)
+        {
+            DEBUGFDEVICE(m_Communication->getDeviceName(), INDI::Logger::DBG_ERROR, "Unexpected firmware version reply: %s", e.what());
+            return false;
+        }
         return true;
     }
     return false;
@@ -418,145 +469,26 @@ bool SestoSenso2::getModel(std::string &model)
 }
 
 /******************************************************************************************************
- * Get SubModel for SestoSenso3 variants
-*******************************************************************************************************/
-bool SestoSenso2::getSubModel(std::string &submodel)
-{
-    json jsonRequest = {{"req", {{"srv", {{"GET_MODEL_SUBMODEL", ""}}}}}};
-    json jsonResponse;
-
-    if (m_Communication->sendRequest(jsonRequest, &jsonResponse))
-    {
-        try
-        {
-            std::string response;
-            jsonResponse["srv"]["GET_MODEL_SUBMODEL"].get_to(response);
-
-            // Parse: "Model = SESTOSENSO3, SubModel = SESTOSENSO3SC, ARCO = Not enabled"
-            size_t subModelPos = response.find("SubModel = ");
-            if (subModelPos != std::string::npos)
-            {
-                subModelPos += 11; // Length of "SubModel = "
-                size_t commaPos = response.find(",", subModelPos);
-                if (commaPos != std::string::npos)
-                {
-                    submodel = response.substr(subModelPos, commaPos - subModelPos);
-                }
-                else
-                {
-                    // No comma found, take until end of string
-                    submodel = response.substr(subModelPos);
-                }
-                return true;
-            }
-        }
-        catch (json::exception &e)
-        {
-            LOGF_ERROR("Error parsing submodel response: %s", e.what());
-        }
-    }
-    return false;
-}
-
-/******************************************************************************************************
  * ===== SESTOSENSO 2 Calibration Methods =====
-*******************************************************************************************************/
-bool SestoSenso2::initCalibrationSS2()
+ *******************************************************************************************************/
+bool SestoSenso2::initCalibration()
 {
     return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "Init"}});
 }
 
-bool SestoSenso2::goOutToFindMaxPosSS2()
+bool SestoSenso2::goOutToFindMaxPos()
 {
     return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "GoOutToFindMaxPos"}});
 }
 
-bool SestoSenso2::storeAsMaxPositionSS2()
+bool SestoSenso2::storeAsMaxPosition()
 {
     return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "StoreAsMaxPos"}});
 }
 
-/******************************************************************************************************
- * ===== SESTOSENSO 3 Manual Calibration Methods =====
-*******************************************************************************************************/
-bool SestoSenso2::initCalibrationSS3Manual()
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "Init-Manual"}});
-}
-
-bool SestoSenso2::storeAsMaxPositionSS3Manual()
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "StoreAsMaxPos-Manual"}});
-}
-
-/******************************************************************************************************
- * ===== SESTOSENSO 3 Semi-Automatic Calibration Methods =====
-*******************************************************************************************************/
-bool SestoSenso2::initCalibrationSS3SemiAuto()
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "Init"}});
-}
-
-bool SestoSenso2::goInToFindMinPosSS3()
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "GoInToFindMinPos"}});
-}
-
-bool SestoSenso2::goOutToFindMaxPosSS3()
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "GoOutToFindMaxPos"}});
-}
-
-bool SestoSenso2::stopMotorSS3()
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "StopMotor"}});
-}
-
-bool SestoSenso2::storeAsMaxPositionSS3SemiAuto()
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "StoreAsMaxPos"}});
-}
-
-bool SestoSenso2::moveInSS3(uint32_t steps)
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "MoveIn-" + std::to_string(steps)}});
-}
-
-bool SestoSenso2::moveOutSS3(uint32_t steps)
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "MoveOut-" + std::to_string(steps)}});
-}
-
-/******************************************************************************************************
- * ===== SESTOSENSO 3 SC Automatic Calibration Methods =====
-*******************************************************************************************************/
-bool SestoSenso2::startAutoCalibrationSS3SC()
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "start_auto_cal"}});
-}
-
-bool SestoSenso2::stopCalibrationSS3()
-{
-    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "stop_calib"}});
-}
-
-/******************************************************************************************************
- * ===== Shared Calibration Methods (All Models) =====
-*******************************************************************************************************/
 bool SestoSenso2::storeAsMinPosition()
 {
     return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "StoreAsMinPos"}});
-}
-
-// SestoSenso3 Recovery Delay
-bool SestoSenso2::setRecoveryDelay(int32_t delay)
-{
-    return m_Communication->set(GENERIC_NODE, {{"RECOVER_DELAY", delay}});
-}
-
-bool SestoSenso2::getRecoveryDelay(int32_t &delay)
-{
-    return m_Communication->get(GENERIC_NODE, "RECOVER_DELAY", delay);
 }
 
 /******************************************************************************************************
@@ -664,9 +596,209 @@ bool SestoSenso2::setMotorHold(bool hold)
 }
 
 /******************************************************************************************************
+ * SestoSenso3 functions
+*******************************************************************************************************/
+SestoSenso3::SestoSenso3(const std::string &name, int port) : Focuser(name, port)
+{
+}
+
+bool SestoSenso3::goAbsolutePosition(uint32_t position)
+{
+    return m_Communication->command(MOT_1, {{"GOTO", position}});
+}
+
+bool SestoSenso3::isBusy()
+{
+    json status;
+    // The SS3 can transiently assert BUSY=0 while MST is still
+    // "CstSpeed" or "dec" during encoder-feedback transitions.
+    if (m_Communication->get(MOT_1, "STATUS", status))
+        return isMotorBusy(status);
+    return false;
+}
+
+bool SestoSenso3::getAbsolutePosition(uint32_t &position)
+{
+    return m_Communication->get(MOT_1, "ABS_POS_STEP", position);
+}
+
+bool SestoSenso3::getModel(std::string &model)
+{
+    return m_Communication->get(GENERIC_NODE, "MODNAME", model);
+}
+
+bool SestoSenso3::getSubModel(std::string &submodel)
+{
+    json jsonRequest = {{"req", {{"srv", {{"GET_MODEL_SUBMODEL", ""}}}}}};
+    json jsonResponse;
+
+    if (m_Communication->sendRequest(jsonRequest, &jsonResponse))
+    {
+        try
+        {
+            std::string response;
+            jsonResponse["srv"]["GET_MODEL_SUBMODEL"].get_to(response);
+
+            size_t subModelPos = response.find("SubModel = ");
+            if (subModelPos != std::string::npos)
+            {
+                subModelPos += 11;
+                size_t commaPos = response.find(",", subModelPos);
+                if (commaPos != std::string::npos)
+                    submodel = response.substr(subModelPos, commaPos - subModelPos);
+                else
+                    submodel = response.substr(subModelPos);
+                return true;
+            }
+        }
+        catch (json::exception &e)
+        {
+            LOGF_ERROR("Error parsing submodel response: %s", e.what());
+        }
+    }
+    return false;
+}
+
+bool SestoSenso3::setRecoveryDelay(int32_t delay)
+{
+    return m_Communication->set(GENERIC_NODE, {{"RECOVER_DELAY", delay}});
+}
+
+bool SestoSenso3::getRecoveryDelay(int32_t &delay)
+{
+    return m_Communication->get(GENERIC_NODE, "RECOVER_DELAY", delay);
+}
+
+bool SestoSenso3::getMotorSettings(MotorRates &rates, MotorCurrents &currents, bool &motorHoldActive)
+{
+    json jsonRequest = {{"req", {{"get", {{"MOT1", { {"FnRUN_ACC", ""},
+                                {"FnRUN_DEC", ""}, {"FnRUN_SPD", ""}, {"FnRUN_CURR_ACC", ""},
+                                {"FnRUN_CURR_DEC", ""}, {"FnRUN_CURR_SPD", ""}, {"FnRUN_CURR_HOLD", ""}, {"HOLDCURR_STATUS", ""}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    json jsonResponse;
+
+    if (m_Communication->sendRequest(jsonRequest, &jsonResponse))
+    {
+        jsonResponse["get"]["MOT1"]["FnRUN_ACC"].get_to(rates.accRate);
+        jsonResponse["get"]["MOT1"]["FnRUN_DEC"].get_to(rates.decRate);
+        jsonResponse["get"]["MOT1"]["FnRUN_SPD"].get_to(rates.runSpeed);
+
+        jsonResponse["get"]["MOT1"]["FnRUN_CURR_ACC"].get_to(currents.accCurrent);
+        jsonResponse["get"]["MOT1"]["FnRUN_CURR_DEC"].get_to(currents.decCurrent);
+        jsonResponse["get"]["MOT1"]["FnRUN_CURR_SPD"].get_to(currents.runCurrent);
+        jsonResponse["get"]["MOT1"]["FnRUN_CURR_HOLD"].get_to(currents.holdCurrent);
+
+        int status = 0;
+        jsonResponse["get"]["MOT1"]["HOLDCURR_STATUS"].get_to(status);
+        motorHoldActive = (status == 1);
+        return true;
+    }
+    return false;
+}
+
+bool SestoSenso3::setMotorRates(const MotorRates &rates)
+{
+    json jsonRates =
+    {
+        {"FnRUN_ACC", rates.accRate},
+        {"FnRUN_DEC", rates.decRate},
+        {"FnRUN_SPD", rates.runSpeed},
+    };
+    return m_Communication->set(MOT_1, jsonRates);
+}
+
+bool SestoSenso3::setMotorCurrents(const MotorCurrents &currents)
+{
+    json jsonCurrents =
+    {
+        {"FnRUN_CURR_ACC", currents.accCurrent},
+        {"FnRUN_CURR_DEC", currents.decCurrent},
+        {"FnRUN_CURR_SPD", currents.runCurrent},
+        {"FnRUN_CURR_HOLD", currents.holdCurrent},
+    };
+    return m_Communication->set(MOT_1, jsonCurrents);
+}
+
+bool SestoSenso3::setMotorHold(bool hold)
+{
+    return m_Communication->set(MOT_1, {{"HOLDCURR_STATUS", hold ? 1 : 0}});
+}
+
+bool SestoSenso3::applyMotorPreset(const std::string &name)
+{
+    return m_Communication->command(GENERIC_NODE, {{"RUNPRESET", name}});
+}
+
+bool SestoSenso3::initCalibrationSemiAuto()
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "Init"}});
+}
+
+bool SestoSenso3::goInToFindMinPos()
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "GoInToFindMinPos"}});
+}
+
+bool SestoSenso3::goOutToFindMaxPos()
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "GoOutToFindMaxPos"}});
+}
+
+bool SestoSenso3::stopMotor()
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "StopMotor"}});
+}
+
+bool SestoSenso3::storeAsMinPosition()
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "StoreAsMinPos"}});
+}
+
+bool SestoSenso3::storeAsMaxPosition()
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "StoreAsMaxPos"}});
+}
+
+bool SestoSenso3::moveIn(uint32_t steps)
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "MoveIn-" + std::to_string(steps)}});
+}
+
+bool SestoSenso3::moveOut(uint32_t steps)
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "MoveOut-" + std::to_string(steps)}});
+}
+
+bool SestoSenso3::startAutoCalibration()
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "start_auto_cal"}});
+}
+
+bool SestoSenso3::stopCalibration()
+{
+    return m_Communication->command(MOT_1, {{"CAL_FOCUSER", "stop_calib"}});
+}
+
+/******************************************************************************************************
  * Esatto functions
 *******************************************************************************************************/
 Esatto::Esatto(const std::string &name, int port) : Focuser(name, port) {}
+bool Esatto::isBusy()
+{
+    json status;
+    // The Esatto (firmware 3.05.28) reports BUSY=0 while MST is still "dec"
+    // and goes on braking for up to ~800 steps.
+    if (m_Communication->get(MOT_1, "STATUS", status))
+        return isMotorBusy(status);
+    return false;
+}
+
 bool Esatto::setBacklash(uint32_t steps)
 {
     return m_Communication->set(MOT_1, {{"BKLASH", steps}});
@@ -691,6 +823,35 @@ bool Esatto::getVoltageUSB(double &value)
 bool Esatto::getModel(std::string &model)
 {
     return m_Communication->get(GENERIC_NODE, "MODNAME", model);
+}
+
+bool Esatto::calibrate()
+{
+    return m_Communication->set(MOT_1, {{"CAL_STATUS", "ManageCalibInMinPosWithSensorAct"}});
+}
+
+bool Esatto::calibrateToSensor()
+{
+    return m_Communication->set(MOT_1, {{"CAL_STATUS", "exec"}});
+}
+
+bool Esatto::isLowProfile()
+{
+    std::string model;
+    return getModel(model) && model.find("LP") != std::string::npos;
+}
+
+bool Esatto::isCalibrating()
+{
+    std::string value;
+    if (m_Communication->get(MOT_1, "CAL_STATUS", value))
+        return isCalibrationRunning(value);
+    return false;
+}
+
+bool Esatto::getCalibrationCount(uint32_t &count)
+{
+    return m_Communication->get(MOT_1, "CAL_NUMOF", count);
 }
 
 /******************************************************************************************************
@@ -793,9 +954,7 @@ bool Arco::isBusy()
 {
     json status;
     if (m_Communication->get(MOT_2, "STATUS", status))
-    {
-        return status["BUSY"] == 1;
-    }
+        return isMotorBusy(status);
     return false;
 }
 
@@ -830,9 +989,7 @@ bool Arco::isCalibrating()
 {
     std::string value;
     if (m_Communication->get(MOT_2, "CAL_STATUS", value))
-    {
-        return value == "exec";
-    }
+        return isCalibrationRunning(value);
     return false;
 }
 

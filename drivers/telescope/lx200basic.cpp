@@ -46,7 +46,7 @@ static std::unique_ptr<LX200Basic> telescope(new LX200Basic());
 ***************************************************************************************/
 LX200Basic::LX200Basic()
 {
-    setVersion(2, 1);
+    setVersion(2, 2);
 
     DBG_SCOPE = INDI::Logger::getInstance().addDebugLevel("Scope Verbose", "SCOPE");
 
@@ -86,8 +86,7 @@ bool LX200Basic::initProperties()
     IUFillNumberVector(&SlewAccuracyNP, SlewAccuracyN, NARRAY(SlewAccuracyN), getDeviceName(), "Slew Accuracy", "",
                        OPTIONS_TAB, IP_RW, 0, IPS_IDLE);
 
-    MountTypeSP.reset();
-    MountTypeSP[MOUNT_ALTAZ].setState(ISS_ON);
+    setMountType(MOUNT_ALTAZ);
 
     addAuxControls();
 

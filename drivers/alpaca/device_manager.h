@@ -90,8 +90,15 @@ class DeviceManager
         static void parseFormUrlEncodedBody(const std::string &body, std::map<std::string, std::string> &params);
 
     private:
-        // Create appropriate bridge for device type
-        std::unique_ptr<IDeviceBridge> createBridge(INDI::BaseDevice device, int deviceNumber);
+        // Alpaca device types ("telescope", "camera", "focuser") for every supported interface of an INDI driver,
+        // empty if none is supported. A device such as a mount with a focuser has one per interface.
+        static std::vector<std::string> getAlpacaDeviceTypes(uint32_t interface);
+
+        // Create a bridge for each supported interface of the device that has no bridge yet
+        void createBridgeIfReady(INDI::BaseDevice device);
+
+        // Create the bridge for one Alpaca device type of the device
+        std::unique_ptr<IDeviceBridge> createBridge(INDI::BaseDevice device, const std::string &deviceType, int deviceNumber);
 
         // Route request to appropriate device
         void routeRequest(int deviceNumber, const std::string &deviceType,
@@ -105,13 +112,13 @@ class DeviceManager
                                      httplib::Response &res,
                                      int clientTransactionID, int serverTransactionID);
 
+        // Alpaca devices are addressed by device type and number, numbers start at 0 for each type
+        using BridgeKey = std::pair<std::string, int>;
+
         // Maps to track devices and bridges
         std::map<std::string, INDI::BaseDevice> m_Devices;  // INDI device name -> device
-        std::map<int, std::unique_ptr<IDeviceBridge>> m_Bridges;  // Alpaca device number -> bridge
-        std::map<std::string, int> m_DeviceNumberMap;  // INDI device name -> Alpaca device number
-
-        // Next available device number
-        int m_NextDeviceNumber {0};
+        std::map<BridgeKey, std::unique_ptr<IDeviceBridge>> m_Bridges;  // Alpaca device type and number -> bridge
+        std::map<std::string, std::vector<BridgeKey>> m_DeviceNumberMap;  // INDI device name -> its Alpaca devices
 
         // AlpacaClient reference
         std::shared_ptr<AlpacaClient> m_Client;

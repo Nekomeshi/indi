@@ -182,3 +182,48 @@ install(TARGETS indi_SVD_MathPlugin
     ARCHIVE DESTINATION ${INDI_MATH_PLUGINS_DIRECTORY}
     LIBRARY DESTINATION ${INDI_MATH_PLUGINS_DIRECTORY}
     RUNTIME DESTINATION ${INDI_MATH_PLUGINS_DIRECTORY})
+
+# #################################################
+# ############### SPK math plugin #################
+# #################################################
+set(SPKMathPlugin_SRCS
+    SPKMathPlugin.cpp
+    spk/vtel.c
+    spk/pmfit.c
+    spk/astr.c
+)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(ERFA IMPORTED_TARGET erfa)
+
+if(ERFA_FOUND)
+add_library(indi_SPK_MathPlugin SHARED ${SPKMathPlugin_SRCS})
+target_include_directories(indi_SPK_MathPlugin
+    PRIVATE
+        ${CMAKE_SOURCE_DIR}/libs/indicore
+        ${CMAKE_CURRENT_SOURCE_DIR}/spk
+)
+target_link_libraries(indi_SPK_MathPlugin
+    indidriver
+    PkgConfig::ERFA
+    ${NOVA_LIBRARIES}
+    $<$<PLATFORM_ID:CYGWIN>:AlignmentDriver>
+)
+
+install(TARGETS indi_SPK_MathPlugin
+    ARCHIVE DESTINATION ${INDI_MATH_PLUGINS_DIRECTORY}
+    LIBRARY DESTINATION ${INDI_MATH_PLUGINS_DIRECTORY}
+    RUNTIME DESTINATION ${INDI_MATH_PLUGINS_DIRECTORY})
+endif(ERFA_FOUND)
+
+# Build the math plugins into their own directory so they can be loaded from the build tree
+# (e.g. by the tests) by setting the INDI_MATH_PLUGINS_DIRECTORY environment variable.
+set(INDI_MATH_PLUGINS_BUILD_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/MathPlugins" CACHE INTERNAL "")
+set(MATH_PLUGIN_TARGETS indi_Nearest_MathPlugin indi_SVD_MathPlugin)
+if(ERFA_FOUND)
+    list(APPEND MATH_PLUGIN_TARGETS indi_SPK_MathPlugin)
+endif(ERFA_FOUND)
+set(INDI_MATH_PLUGIN_TARGETS ${MATH_PLUGIN_TARGETS} CACHE INTERNAL "")
+set_target_properties(${MATH_PLUGIN_TARGETS} PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${INDI_MATH_PLUGINS_BUILD_DIRECTORY}
+    RUNTIME_OUTPUT_DIRECTORY ${INDI_MATH_PLUGINS_BUILD_DIRECTORY})

@@ -1,7 +1,7 @@
 /*
-    ZWO AM5/AM3 INDI driver
+    ZWO Mount INDI driver
 
-    Copyright (C) 2022-2025 Jasem Mutlaq
+    Copyright (C) 2022-2027 Jasem Mutlaq
 
     This library is free software; you can redistribute it and/or
     modify it under the terms of the GNU Lesser General Public
@@ -35,7 +35,7 @@
 
 LX200AM5::LX200AM5()
 {
-    setVersion(1, 4);
+    setVersion(1, 7);
 
     setLX200Capability(LX200_HAS_PULSE_GUIDING);
 
@@ -47,7 +47,8 @@ LX200AM5::LX200AM5()
                            TELESCOPE_HAS_TIME |
                            TELESCOPE_HAS_LOCATION |
                            TELESCOPE_HAS_TRACK_MODE |
-                           TELESCOPE_CAN_HOME_GO,
+                           TELESCOPE_CAN_HOME_GO |
+                           TELESCOPE_CAN_SET_MOUNT_TYPE,
                            SLEW_MODES
                           );
 }
@@ -69,15 +70,16 @@ bool LX200AM5::initProperties()
     ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
     /// Properties
     ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+    // The last known mount type decides the pier side capability before connecting.
+    if (!MountTypeSP.load())
+    {
+        // Older configurations stored it in MOUNT_TYPE (0 = Alt-Az, 1 = Equatorial).
+        int legacyType = 1;
+        if (IUGetConfigOnSwitchIndex(getDeviceName(), "MOUNT_TYPE", &legacyType) == 0 && legacyType == 0)
+            setMountType(MOUNT_ALTAZ);
+    }
 
-    // Mount Type
-    int mountType = Equatorial;
-    IUGetConfigOnSwitchIndex(getDeviceName(), "MOUNT_TYPE", &mountType);
-    MountTypeSP[Azimuth].fill("Azimuth", "Azimuth", mountType == Azimuth ? ISS_ON : ISS_OFF);
-    MountTypeSP[Equatorial].fill("Equatorial", "Equatorial", mountType == Equatorial ? ISS_ON : ISS_OFF);
-    MountTypeSP.fill(getDeviceName(), "MOUNT_TYPE", "Mount Type", MAIN_CONTROL_TAB, IP_RW, ISR_1OFMANY, 60, IPS_IDLE);
-
-    if (mountType == Equatorial)
+    if (getMountType() != MOUNT_ALTAZ)
         SetTelescopeCapability(GetTelescopeCapability() | TELESCOPE_HAS_PIER_SIDE, SLEW_MODES);
 
     // Slew Rates
@@ -110,30 +112,11 @@ bool LX200AM5::initProperties()
     BuzzerSP[Low].fill("LOW", "Low", ISS_OFF);
     BuzzerSP[High].fill("HIGH", "High", ISS_ON);
     BuzzerSP.fill(getDeviceName(), "BUZZER", "Buzzer", OPTIONS_TAB, IP_RW, ISR_1OFMANY, 60, IPS_IDLE);
-    BuzzerSP.onUpdate([this]
-    {
-        if (setBuzzer(BuzzerSP.findOnSwitchIndex()))
-        {
-            BuzzerSP.setState(IPState::IPS_OK);
-        }
-        else
-        {
-            BuzzerSP.setState(IPState::IPS_ALERT);
-        }
-        BuzzerSP.apply();
-    });
 
     // Heavy Duty Mode
     HeavyDutyModeSP[INDI_ENABLED].fill("INDI_ENABLED", "Enabled", ISS_OFF);
     HeavyDutyModeSP[INDI_DISABLED].fill("INDI_DISABLED", "Disabled", ISS_OFF);
     HeavyDutyModeSP.fill(getDeviceName(), "HEAVY_DUTY_MODE", "Heavy Duty Mode", MOTION_TAB, IP_RW, ISR_1OFMANY, 60, IPS_IDLE);
-    HeavyDutyModeSP.onUpdate([this]
-    {
-        bool enabled = HeavyDutyModeSP[INDI_ENABLED].getState() == ISS_ON;
-        IPState state = setHeavyDutyMode(enabled) ? IPS_OK : IPS_ALERT;
-        HeavyDutyModeSP.setState(state);
-        HeavyDutyModeSP.apply();
-    });
 
     // Meridian Flip Enable
     MeridianFlipSP[INDI_ENABLED].fill("INDI_ENABLED", "Enabled", ISS_ON);
@@ -158,58 +141,33 @@ bool LX200AM5::initProperties()
     AltitudeLimitSP[INDI_DISABLED].fill("DISABLE", "Disable", ISS_ON);
     AltitudeLimitSP.fill(getDeviceName(), "ALTITUDE_LIMIT_CONTROL", "Altitude Limit Control", ALTITUDE_LIMIT_TAB, IP_RW,
                          ISR_1OFMANY, 60, IPS_IDLE);
-    AltitudeLimitSP.onUpdate([this]
-    {
-        if (AltitudeLimitSP[INDI_ENABLED].getState() == ISS_ON)
-        {
-            AltitudeLimitSP.setState(setAltitudeLimitEnabled(true) ? IPS_OK : IPS_ALERT);
-        }
-        else if (AltitudeLimitSP[INDI_DISABLED].getState() == ISS_ON)
-        {
-            AltitudeLimitSP.setState(setAltitudeLimitEnabled(false) ? IPS_OK : IPS_ALERT);
-        }
-        AltitudeLimitSP.apply();
-    });
 
     AltitudeLimitUpperNP[0].fill("UPPER_LIMIT", "Upper Limit (deg)", "%.f", 60, 90, 1, 90);
     AltitudeLimitUpperNP.fill(getDeviceName(), "ALTITUDE_UPPER_LIMIT", "Altitude Upper Limit", ALTITUDE_LIMIT_TAB, IP_RW, 60,
                               IPS_IDLE);
-    AltitudeLimitUpperNP.onUpdate([this]
-    {
-        AltitudeLimitUpperNP.setState(setAltitudeLimitUpper(AltitudeLimitUpperNP[0].getValue()) ? IPS_OK : IPS_ALERT);
-        AltitudeLimitUpperNP.apply();
-    });
 
     AltitudeLimitLowerNP[0].fill("LOWER_LIMIT", "Lower Limit (deg)", "%.f", 0, 30, 1, 0);
     AltitudeLimitLowerNP.fill(getDeviceName(), "ALTITUDE_LOWER_LIMIT", "Altitude Lower Limit", ALTITUDE_LIMIT_TAB, IP_RW, 60,
                               IPS_IDLE);
-    AltitudeLimitLowerNP.onUpdate([this]
-    {
-        AltitudeLimitLowerNP.setState(setAltitudeLimitLower(AltitudeLimitLowerNP[0].getValue()) ? IPS_OK : IPS_ALERT);
-        AltitudeLimitLowerNP.apply();
-    });
 
     // Multi-Star Alignment
     MultiStarAlignSP[CLEAR_ALIGNMENT_DATA].fill("CLEAR", "Clear Data", ISS_OFF);
     MultiStarAlignSP.fill(getDeviceName(), "MULTI_STAR_ALIGNMENT", "Multi-Star Alignment", ALIGNMENT_TAB, IP_RW, ISR_ATMOST1,
                           60, IPS_IDLE);
-    MultiStarAlignSP.onUpdate([this]
-    {
-        if (MultiStarAlignSP[CLEAR_ALIGNMENT_DATA].getState() == ISS_ON)
-        {
-            MultiStarAlignSP.setState(clearMultiStarAlignmentData() ? IPS_OK : IPS_ALERT);
-            MultiStarAlignSP.apply();
-        }
-    });
 
     // Variable Slew Speed
     VariableSlewRateNP[0].fill("RATE", "Rate (x Sidereal)", "%.2f", 0.00, 1440.00, 0.01, 1440.00);
     VariableSlewRateNP.fill(getDeviceName(), "VARIABLE_SLEW_RATE", "Variable Slew Rate", MOTION_TAB, IP_RW, 60, IPS_IDLE);
-    VariableSlewRateNP.onUpdate([this]
-    {
-        VariableSlewRateNP.setState(setVariableSlewRate(VariableSlewRateNP[0].getValue()) ? IPS_OK : IPS_ALERT);
-        VariableSlewRateNP.apply();
-    });
+
+    // Firmware
+    FirmwareTP[FIRMWARE_MODEL].fill("MODEL", "Model", "");
+    FirmwareTP[FIRMWARE_VERSION].fill("VERSION", "Version", "");
+    FirmwareTP.fill(getDeviceName(), "MOUNT_FIRMWARE", "Firmware", INFO_TAB, IP_RO, 60, IPS_IDLE);
+
+    // Custom park position (config only, never defined)
+    CustomParkSP[0].fill("SET", "Set", ISS_OFF);
+    CustomParkSP.fill(getDeviceName(), "CUSTOM_PARK_POSITION", "Custom Park", SITE_TAB, IP_RW, ISR_NOFMANY, 60, IPS_IDLE);
+    CustomParkSP.load();
 
     return true;
 }
@@ -231,7 +189,7 @@ bool LX200AM5::updateProperties()
         defineProperty(HeavyDutyModeSP);
 
         // Only define meridian flip properties for equatorial mount
-        if (MountTypeSP[Equatorial].getState() == ISS_ON)
+        if (getMountType() != MOUNT_ALTAZ)
         {
             defineProperty(MeridianFlipSP);
             defineProperty(PostMeridianTrackSP);
@@ -248,6 +206,8 @@ bool LX200AM5::updateProperties()
 
         // Variable Slew Speed
         defineProperty(VariableSlewRateNP);
+
+        defineProperty(FirmwareTP);
     }
     else
     {
@@ -257,7 +217,7 @@ bool LX200AM5::updateProperties()
         deleteProperty(HeavyDutyModeSP);
 
         // Only delete meridian flip properties if they were defined
-        if (MountTypeSP[Equatorial].getState() == ISS_ON)
+        if (getMountType() != MOUNT_ALTAZ)
         {
             deleteProperty(MeridianFlipSP);
             deleteProperty(PostMeridianTrackSP);
@@ -274,6 +234,8 @@ bool LX200AM5::updateProperties()
 
         // Variable Slew Speed
         deleteProperty(VariableSlewRateNP);
+
+        deleteProperty(FirmwareTP);
     }
 
     return true;
@@ -312,26 +274,26 @@ bool LX200AM5::checkConnection()
 /////////////////////////////////////////////////////////////////////////////
 void LX200AM5::setup()
 {
-    // Mount Type
-    //    MountTypeSP.setState(setMountType(MountTypeSP.findOnSwitchIndex()) ? IPS_OK : IPS_ALERT);
-    //    MountTypeSP.apply();
-
     InitPark();
 
-    getMountType();
+    getFirmwareInfo();
+    readMountType();
     getTrackMode();
     getGuideRate();
     getBuzzer();
     getHeavyDutyMode();
 
     // Only get meridian flip settings for equatorial mount
-    if (MountTypeSP[Equatorial].getState() == ISS_ON)
+    if (getMountType() != MOUNT_ALTAZ)
         getMeridianFlipSettings();
 
     // Get altitude limit settings
     getAltitudeLimitStatus();
     getAltitudeLimitUpper();
     getAltitudeLimitLower();
+
+    // A park made outside the driver (e.g. by the vendor app) leaves the mount latched in the parked state.
+    checkMountParkState();
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -341,48 +303,81 @@ bool LX200AM5::ISNewSwitch(const char *dev, const char *name, ISState *states, c
 {
     if (dev != nullptr && strcmp(dev, getDeviceName()) == 0)
     {
-        // Meridian Flip
+        // Buzzer
+        if (BuzzerSP.isNameMatch(name))
+        {
+            return updateProperty(BuzzerSP, states, names, n, [this, names]()
+            {
+                if (BuzzerSP[Off].isNameMatch(names[0]))
+                    return setBuzzer(Off);
+                if (BuzzerSP[Low].isNameMatch(names[0]))
+                    return setBuzzer(Low);
+                if (BuzzerSP[High].isNameMatch(names[0]))
+                    return setBuzzer(High);
+                return false;
+            }, true);
+        }
+
+        // Heavy Duty Mode
+        if (HeavyDutyModeSP.isNameMatch(name))
+        {
+            return updateProperty(HeavyDutyModeSP, states, names, n, [this, names]()
+            {
+                return setHeavyDutyMode(HeavyDutyModeSP[INDI_ENABLED].isNameMatch(names[0]));
+            }, true);
+        }
+
+        // Meridian Flip Enable
         if (MeridianFlipSP.isNameMatch(name))
         {
-            MeridianFlipSP.update(states, names, n);
-            auto rc = setMeridianFlipSettings(MeridianFlipSP[INDI_ENABLED].getState() == ISS_ON,
-                                              PostMeridianTrackSP[TRACK].getState() == ISS_ON,
-                                              MeridianLimitNP[0].getValue());
-            MeridianFlipSP.setState(rc ? IPS_OK : IPS_ALERT);
-            MeridianFlipSP.apply();
-            saveConfig(MeridianFlipSP);
-            return true;
+            return updateProperty(MeridianFlipSP, states, names, n, [this, names]()
+            {
+                return setMeridianFlipSettings(MeridianFlipSP[INDI_ENABLED].isNameMatch(names[0]),
+                                               PostMeridianTrackSP[TRACK].getState() == ISS_ON,
+                                               MeridianLimitNP[0].getValue());
+            }, true);
         }
 
         // Post Meridian Track
         if (PostMeridianTrackSP.isNameMatch(name))
         {
-            PostMeridianTrackSP.update(states, names, n);
-            auto rc = setMeridianFlipSettings(MeridianFlipSP[INDI_ENABLED].getState() == ISS_ON,
-                                              PostMeridianTrackSP[TRACK].getState() == ISS_ON,
-                                              MeridianLimitNP[0].getValue());
-            PostMeridianTrackSP.setState(rc ? IPS_OK : IPS_ALERT);
-            PostMeridianTrackSP.apply();
-            saveConfig(PostMeridianTrackSP);
+            return updateProperty(PostMeridianTrackSP, states, names, n, [this, names]()
+            {
+                return setMeridianFlipSettings(MeridianFlipSP[INDI_ENABLED].getState() == ISS_ON,
+                                               PostMeridianTrackSP[TRACK].isNameMatch(names[0]),
+                                               MeridianLimitNP[0].getValue());
+            }, true);
+        }
+
+        // Custom park position, only received when the config is loaded.
+        if (CustomParkSP.isNameMatch(name))
+        {
+            CustomParkSP.update(states, names, n);
             return true;
         }
 
-        // Mount Type
-        if (MountTypeSP.isNameMatch(name))
+        // Altitude Limit Enable/Disable
+        if (AltitudeLimitSP.isNameMatch(name))
         {
-            int previousType = MountTypeSP.findOnSwitchIndex();
-            MountTypeSP.update(states, names, n);
-            IPState state = IPS_OK;
-            // Only update if already connected.
-            if (isConnected())
+            return updateProperty(AltitudeLimitSP, states, names, n, [this, names]()
             {
-                auto targetType = MountTypeSP.findOnSwitchIndex();
-                state = setMountType(targetType) ? IPS_OK : IPS_ALERT;
-                if (state == IPS_OK && previousType != targetType)
-                    LOG_WARN("You must restart mount for change to take effect.");
+                return setAltitudeLimitEnabled(AltitudeLimitSP[INDI_ENABLED].isNameMatch(names[0]));
+            }, true);
+        }
+
+        // Multi-Star Alignment (momentary action — handled manually like AbortRotatorSP in rotator interface)
+        if (MultiStarAlignSP.isNameMatch(name))
+        {
+            MultiStarAlignSP.update(states, names, n);
+            if (MultiStarAlignSP[CLEAR_ALIGNMENT_DATA].getState() == ISS_ON)
+            {
+                MultiStarAlignSP.setState(clearMultiStarAlignmentData() ? IPS_OK : IPS_ALERT);
+
             }
-            MountTypeSP.setState(state);
-            MountTypeSP.apply();
+            else
+                MultiStarAlignSP.setState(IPS_IDLE);
+
+            MultiStarAlignSP.apply();
             return true;
         }
     }
@@ -397,25 +392,51 @@ bool LX200AM5::ISNewNumber(const char *dev, const char *name, double values[], c
 {
     if (dev != nullptr && strcmp(dev, getDeviceName()) == 0)
     {
-        if (MeridianLimitNP.isNameMatch(name))
-        {
-            MeridianLimitNP.update(values, names, n);
-            auto rc = setMeridianFlipSettings(MeridianFlipSP[INDI_ENABLED].getState() == ISS_ON,
-                                              PostMeridianTrackSP[TRACK].getState() == ISS_ON,
-                                              MeridianLimitNP[0].getValue());
-            MeridianLimitNP.setState(rc ? IPS_OK : IPS_ALERT);
-            MeridianLimitNP.apply();
-            saveConfig(MeridianLimitNP);
-            return true;
-        }
-
+        // Guide Rate
         if (GuideRateNP.isNameMatch(name))
         {
-            GuideRateNP.update(values, names, n);
-            GuideRateNP.setState(setGuideRate(GuideRateNP[0].getValue()) ? IPS_OK : IPS_ALERT);
-            GuideRateNP.apply();
-            saveConfig(GuideRateNP);
-            return true;
+            return updateProperty(GuideRateNP, values, names, n, [this, values]()
+            {
+                return setGuideRate(values[0]);
+            }, true);
+        }
+
+        // Meridian Flip Limit
+        if (MeridianLimitNP.isNameMatch(name))
+        {
+            return updateProperty(MeridianLimitNP, values, names, n, [this, values]()
+            {
+                return setMeridianFlipSettings(MeridianFlipSP[INDI_ENABLED].getState() == ISS_ON,
+                                               PostMeridianTrackSP[TRACK].getState() == ISS_ON,
+                                               values[0]);
+            }, true);
+        }
+
+        // Altitude Upper Limit
+        if (AltitudeLimitUpperNP.isNameMatch(name))
+        {
+            return updateProperty(AltitudeLimitUpperNP, values, names, n, [this, values]()
+            {
+                return setAltitudeLimitUpper(values[0]);
+            }, true);
+        }
+
+        // Altitude Lower Limit
+        if (AltitudeLimitLowerNP.isNameMatch(name))
+        {
+            return updateProperty(AltitudeLimitLowerNP, values, names, n, [this, values]()
+            {
+                return setAltitudeLimitLower(values[0]);
+            }, true);
+        }
+
+        // Variable Slew Rate
+        if (VariableSlewRateNP.isNameMatch(name))
+        {
+            return updateProperty(VariableSlewRateNP, values, names, n, [this, values]()
+            {
+                return setVariableSlewRate(values[0]);
+            });
         }
     }
 
@@ -425,30 +446,39 @@ bool LX200AM5::ISNewNumber(const char *dev, const char *name, double values[], c
 /////////////////////////////////////////////////////////////////////////////
 ///
 /////////////////////////////////////////////////////////////////////////////
-bool LX200AM5::setMountType(int type)
+bool LX200AM5::SetMountType(TelescopeMountType type)
 {
-    return sendCommand((type == Azimuth) ? ":AA#" : ":AP#");
+    if (type == MOUNT_EQ_FORK)
+    {
+        LOG_ERROR("AM5 supports Alt-Az and German equatorial modes only.");
+        return false;
+    }
+
+    // When disconnected the selection is only saved.
+    if (!isConnected())
+        return true;
+
+    if (!sendCommand((type == MOUNT_ALTAZ) ? ":AA#" : ":AP#"))
+        return false;
+
+    LOG_WARN("You must restart mount for change to take effect.");
+    return true;
 }
 
 /////////////////////////////////////////////////////////////////////////////
 ///
 /////////////////////////////////////////////////////////////////////////////
-bool LX200AM5::getMountType()
+bool LX200AM5::readMountType()
 {
     char response[DRIVER_LEN] = {0};
-    if (sendCommand(":GU#", response))
-    {
-        MountTypeSP.reset();
-        MountTypeSP[Azimuth].setState(strchr(response, 'Z') ? ISS_ON : ISS_OFF);
-        MountTypeSP[Equatorial].setState(strchr(response, 'G') ? ISS_ON : ISS_OFF);
-        MountTypeSP.setState(IPS_OK);
-        return true;
-    }
-    else
-    {
-        MountTypeSP.setState(IPS_ALERT);
-        return true;
-    }
+    if (!sendCommand(":GU#", response))
+        return false;
+
+    if (strchr(response, 'Z'))
+        setMountType(MOUNT_ALTAZ);
+    else if (strchr(response, 'G'))
+        setMountType(MOUNT_EQ_GEM);
+    return true;
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -585,7 +615,9 @@ bool LX200AM5::getHeavyDutyMode()
 /////////////////////////////////////////////////////////////////////////////
 bool LX200AM5::setHeavyDutyMode(bool enable)
 {
-    return sendCommand(enable ? ":SRl720#" : ":SRl1440#");
+    // Reply must be read, otherwise it is left in the input stream for the next command.
+    char response[DRIVER_LEN] = {0};
+    return sendCommand(enable ? ":SRl720#" : ":SRl1440#", response, -1, 1) && response[0] == '1';
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -645,7 +677,9 @@ bool LX200AM5::getMeridianFlipSettings()
 /////////////////////////////////////////////////////////////////////////////
 bool LX200AM5::setAltitudeLimitEnabled(bool enable)
 {
-    return sendCommand(enable ? ":SLE#" : ":SLD#");
+    // Reply must be read, otherwise it is left in the input stream for the next command.
+    char response[DRIVER_LEN] = {0};
+    return sendCommand(enable ? ":SLE#" : ":SLD#", response, -1, 1) && response[0] == '1';
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -862,7 +896,15 @@ bool LX200AM5::updateLocation(double latitude, double longitude, double elevatio
 /////////////////////////////////////////////////////////////////////////////
 bool LX200AM5::Park()
 {
-    bool rc = park();
+    m_MountParking = false;
+
+    bool rc = false;
+    // Without a custom park position, the mount would go to its factory park position which is horizontal.
+    if (hasCustomParkPosition() && CustomParkSP[0].getState() == ISS_ON)
+        rc = parkToMountPosition();
+    else
+        rc = park();
+
     if (rc)
         TrackState = SCOPE_PARKING;
     return rc;
@@ -873,9 +915,214 @@ bool LX200AM5::Park()
 /////////////////////////////////////////////////////////////////////////////
 bool LX200AM5::UnPark()
 {
+    // :hP# latches the parked state in the mount and only :Spu# releases it.
+    if (hasMountPark())
+    {
+        char response[DRIVER_LEN] = {0};
+        if (!sendStatusCommand(":Spu#", response))
+        {
+            LOG_ERROR("Failed to unpark mount.");
+            return false;
+        }
+
+        if (response[0] != '1')
+        {
+            // A mount that is not latched as parked (e.g. parked by going home) refuses to unpark.
+            char state = 0;
+            if (!getMountParkState(state) || state != '0')
+            {
+                LOGF_ERROR("Mount refused to unpark (%s).", response);
+                return false;
+            }
+        }
+    }
+
     TrackState = SCOPE_IDLE;
     SetParked(false);
     return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+///
+/////////////////////////////////////////////////////////////////////////////
+bool LX200AM5::SetCurrentPark()
+{
+    if (!hasCustomParkPosition())
+    {
+        LOGF_WARN("Setting the park position requires mount firmware 1.3.0 or later (detected %s).",
+                  FirmwareTP[FIRMWARE_VERSION].getText());
+        return false;
+    }
+
+    char response[DRIVER_LEN] = {0};
+    if (!sendStatusCommand(":Sp01#", response))
+    {
+        LOG_ERROR("Failed to set park position.");
+        return false;
+    }
+
+    switch (response[0])
+    {
+        case '1':
+            LOG_INFO("Current position is stored as the mount park position.");
+            break;
+        case '2':
+            LOG_INFO("Current position is already the mount park position.");
+            break;
+        case '3':
+            LOG_ERROR("Mount refused the park position: only one park position can be set.");
+            return false;
+        case '4':
+            LOG_ERROR("Mount refused the park position: only available in equatorial mode.");
+            return false;
+        case '5':
+            LOG_ERROR("Mount refused the park position: the mount has to be homed first.");
+            return false;
+        case '9':
+            LOG_ERROR("Mount refused the park position: the mount is moving.");
+            return false;
+        default:
+            LOGF_ERROR("Mount refused the park position (%s).", response);
+            return false;
+    }
+
+    // Park to the stored position from now on.
+    CustomParkSP[0].setState(ISS_ON);
+    saveConfig();
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// There is no command to restore the factory park position, so default
+/// parking goes back to the home position.
+/////////////////////////////////////////////////////////////////////////////
+bool LX200AM5::SetDefaultPark()
+{
+    CustomParkSP[0].setState(ISS_OFF);
+    saveConfig();
+
+    LOG_INFO("Mount parks at the home position.");
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+///
+/////////////////////////////////////////////////////////////////////////////
+bool LX200AM5::parkToMountPosition()
+{
+    char status[DRIVER_LEN] = {0};
+    if (!sendCommand(":GU#", status))
+        return false;
+
+    if (strchr(status, 'Z'))
+    {
+        LOG_ERROR("Parking to the mount park position is only available in equatorial mode.");
+        return false;
+    }
+
+    if (!SetTrackEnabled(false))
+    {
+        LOG_ERROR("Failed to stop tracking before parking.");
+        return false;
+    }
+
+    m_ParkMoved = false;
+    m_ParkDeadline = std::chrono::steady_clock::now() + PARK_START_TIMEOUT;
+
+    LOG_INFO("Parking to the mount park position...");
+    m_MountParking = sendCommand(":hP#");
+    return m_MountParking;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// :Gps# 0: not parked, 1: parking, 2: parked, 3: park error
+/////////////////////////////////////////////////////////////////////////////
+bool LX200AM5::getMountParkState(char &state)
+{
+    char response[DRIVER_LEN] = {0};
+    if (!sendCommand(":Gps#", response))
+        return false;
+
+    state = response[0];
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+///
+/////////////////////////////////////////////////////////////////////////////
+void LX200AM5::checkMountParkState()
+{
+    m_MountParking = false;
+
+    char state = 0;
+    if (!hasMountPark() || !getMountParkState(state))
+        return;
+
+    if (state == '2' && !isParked())
+    {
+        LOG_INFO("Mount reports it is parked.");
+        SetParked(true);
+    }
+    else if (state == '1')
+    {
+        LOG_INFO("Mount is parking...");
+        TrackState = SCOPE_PARKING;
+        m_MountParking = true;
+        m_ParkMoved = true;
+        ParkSP.setState(IPS_BUSY);
+        ParkSP.apply();
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+///
+/////////////////////////////////////////////////////////////////////////////
+void LX200AM5::updateMountPark(bool slewComplete)
+{
+    const bool slewing = !slewComplete;
+    const bool timedOut = std::chrono::steady_clock::now() > m_ParkDeadline;
+
+    char state = 0;
+    // Try again on next poll.
+    if (!getMountParkState(state))
+        return;
+
+    switch (state)
+    {
+        case '2':
+            m_MountParking = false;
+            SetParked(true);
+            break;
+
+        case '1':
+            m_ParkMoved = true;
+            break;
+
+        case '0':
+            if (slewing)
+                m_ParkMoved = true;
+            else if (!m_ParkMoved && timedOut)
+                failMountPark("mount did not start moving to the park position");
+            break;
+
+        default:
+            failMountPark("mount reported a park error");
+            break;
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+///
+/////////////////////////////////////////////////////////////////////////////
+void LX200AM5::failMountPark(const char *reason)
+{
+    LOGF_ERROR("Park failed: %s.", reason);
+    m_MountParking = false;
+    TrackState = SCOPE_IDLE;
+    ParkSP.reset();
+    ParkSP[isParked() ? PARK : UNPARK].setState(ISS_ON);
+    ParkSP.setState(IPS_ALERT);
+    ParkSP.apply();
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -913,10 +1160,10 @@ bool LX200AM5::ReadScopeStatus()
     }
     else if (TrackState == SCOPE_PARKING)
     {
-        if (slewComplete)
-        {
+        if (m_MountParking)
+            updateMountPark(slewComplete);
+        else if (slewComplete)
             SetParked(true);
-        }
     }
     else
     {
@@ -950,6 +1197,86 @@ bool LX200AM5::ReadScopeStatus()
     }
 
     NewRaDec(currentRA, currentDEC);
+
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+///
+/////////////////////////////////////////////////////////////////////////////
+void LX200AM5::getFirmwareInfo()
+{
+    m_FirmwareVersion = 0;
+
+    char response[DRIVER_LEN] = {0};
+    if (sendCommand(":GVP#", response))
+    {
+        char *term = strchr(response, DRIVER_STOP_CHAR);
+        if (term)
+            *term = '\0';
+        FirmwareTP[FIRMWARE_MODEL].setText(response);
+    }
+
+    memset(response, 0, sizeof(response));
+    if (sendCommand(":GV#", response))
+    {
+        char *term = strchr(response, DRIVER_STOP_CHAR);
+        if (term)
+            *term = '\0';
+        FirmwareTP[FIRMWARE_VERSION].setText(response);
+
+        int major = 0, minor = 0, patch = 0;
+        if (sscanf(response, "%d.%d.%d", &major, &minor, &patch) == 3)
+            m_FirmwareVersion = (major << 16) | (minor << 8) | patch;
+        else
+            LOGF_WARN("Unexpected firmware version format: %s", response);
+    }
+
+    FirmwareTP.setState(m_FirmwareVersion > 0 ? IPS_OK : IPS_ALERT);
+
+    LOGF_INFO("Mount %s firmware %s.", FirmwareTP[FIRMWARE_MODEL].getText(), FirmwareTP[FIRMWARE_VERSION].getText());
+    if (!hasCustomParkPosition())
+        LOG_INFO("Mount parks at the home position. Custom park position requires firmware 1.3.0 or later.");
+    else if (CustomParkSP[0].getState() == ISS_ON)
+        LOG_INFO("Mount parks at the custom park position.");
+    else
+        LOG_INFO("Mount parks at the home position. To use a custom park position, slew to it and set it as current park position.");
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Send Status Command
+/////////////////////////////////////////////////////////////////////////////
+bool LX200AM5::sendStatusCommand(const char * cmd, char * res)
+{
+    int nbytes_written = 0, nbytes_read = 0;
+
+    tcflush(PortFD, TCIOFLUSH);
+
+    LOGF_DEBUG("CMD <%s>", cmd);
+    int rc = tty_write_string(PortFD, cmd, &nbytes_written);
+    if (rc == TTY_OK)
+        rc = tty_read(PortFD, res, 1, DRIVER_TIMEOUT, &nbytes_read);
+    // Errors are reported as e<code>#
+    if (rc == TTY_OK && res[0] == 'e')
+        rc = tty_nread_section(PortFD, res + 1, DRIVER_LEN - 2, DRIVER_STOP_CHAR, DRIVER_TIMEOUT, &nbytes_read);
+
+    if (rc != TTY_OK)
+    {
+        char errstr[MAXRBUF] = {0};
+        tty_error_msg(rc, errstr, MAXRBUF);
+        LOGF_ERROR("Serial error: %s.", errstr);
+        return false;
+    }
+
+    char *term = strchr(res, DRIVER_STOP_CHAR);
+    if (term)
+        *term = '\0';
+    else if (res[0] != 'e')
+        res[1] = '\0';
+
+    LOGF_DEBUG("RES <%s>", res);
+
+    tcflush(PortFD, TCIOFLUSH);
 
     return true;
 }
@@ -1072,4 +1399,26 @@ std::vector<std::string> LX200AM5::split(const std::string &input, const std::st
     first{input.begin(), input.end(), re, -1},
           last;
     return {first, last};
+}
+
+/////////////////////////////////////////////////////////////////////////////
+///
+/////////////////////////////////////////////////////////////////////////////
+bool LX200AM5::saveConfigItems(FILE *fp)
+{
+    LX200Generic::saveConfigItems(fp);
+
+    GuideRateNP.save(fp);
+    BuzzerSP.save(fp);
+    HeavyDutyModeSP.save(fp);
+    MeridianFlipSP.save(fp);
+    PostMeridianTrackSP.save(fp);
+    MeridianLimitNP.save(fp);
+    AltitudeLimitSP.save(fp);
+    AltitudeLimitUpperNP.save(fp);
+    AltitudeLimitLowerNP.save(fp);
+    VariableSlewRateNP.save(fp);
+    CustomParkSP.save(fp);
+
+    return true;
 }

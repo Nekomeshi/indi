@@ -1,7 +1,6 @@
 # INDI Core Library
 
 [![Linux](https://github.com/indilib/indi/actions/workflows/linux.yml/badge.svg)](https://github.com/indilib/indi/actions)
-[![Debian Packages](https://github.com/indilib/indi/actions/workflows/linux-packages.yml/badge.svg)](https://github.com/indilib/indi/actions)
 [![MacOS](https://github.com/indilib/indi/actions/workflows/macos.yml/badge.svg)](https://github.com/indilib/indi/actions)
 [![Visual Studio](https://github.com/indilib/indi/actions/workflows/windows-visual.yml/badge.svg)](https://github.com/indilib/indi/actions)
 [![MinGW](https://github.com/indilib/indi/actions/workflows/windows-mingw.yml/badge.svg)](https://github.com/indilib/indi/actions)
@@ -75,7 +74,8 @@ sudo apt-get install -y \
   libboost-regex-dev \
   libcurl4-gnutls-dev \
   libtheora-dev \
-  libxisf-dev
+  libxisf-dev \
+  liberfa-dev
 
 ```
 
@@ -97,8 +97,30 @@ sudo pacman -S --needed \
   curl \
   libtiff \
   fftw \
-  libxisf
+  libxisf \
+  erfa
 ```
+
+On macOS, install Xcode or the Command Line Tools (`xcode-select --install`), then the dependencies with [Homebrew](https://brew.sh):
+
+```bash
+brew install \
+  git \
+  cmake \
+  ninja \
+  libnova \
+  cfitsio \
+  libusb \
+  libev \
+  gsl \
+  jpeg \
+  curl \
+  fftw \
+  librtlsdr \
+  erfa
+```
+
+If a build on macOS fails with `'cstddef' file not found`, the Command Line Tools are missing or an existing build directory still points to a macOS SDK removed by a system update: run `xcode-select --install` and delete the build directory before building again.
 
 ## Create Project Directory
 
@@ -131,6 +153,8 @@ cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 sudo cmake --install build
 ```
+
+On macOS, `/usr` is read-only, so install to `/usr/local` instead: `-DCMAKE_INSTALL_PREFIX=/usr/local`.
 
 ## Build indi-core (script)
 
@@ -288,6 +312,15 @@ INDI uses [Artistic Style](http://astyle.sourceforge.net) to format all the C++ 
 ```
 
 Some IDEs (e.g. QtCreator) support automatic formatting for the code everytime you save the file to disk.
+
+Every pull request is checked against these rules, for the functions it changes in `.c`, `.cpp`, `.cxx` and `.h` files (bundled third-party libraries are not checked). Different astyle versions format some constructs differently, so the check uses the version pinned in [.astyle-version](.astyle-version). You can run the same check before you submit:
+
+```
+scripts/check-codestyle.sh <file>                   # your uncommitted changes
+scripts/check-codestyle.sh <file> upstream/master   # everything on your branch, compared with the branch it targets
+```
+
+The script refuses to run with another astyle version. If [uv](https://docs.astral.sh/uv/) is installed, it fetches the pinned version by itself; otherwise install it with `pip install astyle==$(cat .astyle-version)`, or set `ASTYLE_BIN` to a matching binary.
 
 ### How to create Github pull request (PR)
 

@@ -52,6 +52,12 @@ bool DomeSim::initProperties()
 
     SetParkDataType(PARK_AZ);
 
+    // The simulator traditionally closes the shutter on park and opens it on unpark.
+    // Keep that as the default, unless the user saved a different policy.
+    ShutterParkPolicySP[SHUTTER_CLOSE_ON_PARK].setState(ISS_ON);
+    ShutterParkPolicySP[SHUTTER_OPEN_ON_UNPARK].setState(ISS_ON);
+    ShutterParkPolicySP.load();
+
     addAuxControls();
 
     return true;
@@ -159,25 +165,32 @@ void DomeSim::TimerHit()
 
     if (DomeAbsPosNP.getState() == IPS_BUSY)
     {
-        // Find shortest distance given target degree
-        double a = targetAz;
         double b = DomeAbsPosNP[0].getValue();
-        int sign = (a - b >= 0 && a - b <= 180) || (a - b <= -180 && a - b >= -360) ? 1 : -1;
-        double diff = domeSpeed * sign;
-        b += diff;
-        DomeAbsPosNP[0].setValue(range360(b));
 
-        if (std::abs(targetAz - DomeAbsPosNP[0].getValue()) <= domeSpeed)
+        if (m_MoveDirection != 0)
         {
-            DomeAbsPosNP[0].setValue(targetAz);
-            LOG_INFO("Dome reached requested azimuth angle.");
+            // Continuous jog: DOME_CW increases azimuth, DOME_CCW decreases it.
+            DomeAbsPosNP[0].setValue(range360(b + domeSpeed * m_MoveDirection));
+        }
+        else
+        {
+            // Find shortest distance given target degree
+            double a = targetAz;
+            int sign = (a - b >= 0 && a - b <= 180) || (a - b <= -180 && a - b >= -360) ? 1 : -1;
+            DomeAbsPosNP[0].setValue(range360(b + domeSpeed * sign));
 
-            if (getDomeState() == DOME_PARKING)
-                SetParked(true);
-            else if (getDomeState() == DOME_UNPARKING)
-                SetParked(false);
-            else
-                setDomeState(DOME_SYNCED);
+            if (std::abs(targetAz - DomeAbsPosNP[0].getValue()) <= domeSpeed)
+            {
+                DomeAbsPosNP[0].setValue(targetAz);
+                LOG_INFO("Dome reached requested azimuth angle.");
+
+                if (getDomeState() == DOME_PARKING)
+                    SetParked(true);
+                else if (getDomeState() == DOME_UNPARKING)
+                    SetParked(false);
+                else
+                    setDomeState(DOME_SYNCED);
+            }
         }
 
         DomeAbsPosNP.apply();
@@ -191,12 +204,9 @@ void DomeSim::TimerHit()
         if (m_ShutterDistance <= 0)
         {
             m_ShutterDistance = 0;
-            DomeShutterSP.setState(IPS_OK);
-            LOGF_INFO("Shutter is %s.", (DomeShutterSP[0].getState() == ISS_ON ? "open" : "closed"));
-            DomeShutterSP.apply();
-
-            if (getDomeState() == DOME_UNPARKING)
-                SetParked(false);
+            auto opened = DomeShutterSP[SHUTTER_OPEN].getState() == ISS_ON;
+            LOGF_INFO("Shutter is %s.", opened ? "open" : "closed");
+            setShutterState(opened ? SHUTTER_OPENED : SHUTTER_CLOSED);
         }
     }
 
@@ -210,12 +220,14 @@ IPState DomeSim::Move(DomeDirection dir, DomeMotionCommand operation)
 {
     if (operation == MOTION_START)
     {
-        targetAz = (dir == DOME_CW) ? 1e6 : -1e6;
+        // DOME_CW increases the azimuth, DOME_CCW decreases it (see INDI::Dome convention).
+        m_MoveDirection = (dir == DOME_CW) ? 1 : -1;
         DomeAbsPosNP.setState(IPS_BUSY);
     }
     else
     {
-        targetAz = 0;
+        m_MoveDirection = 0;
+        targetAz        = DomeAbsPosNP[0].getValue();
         DomeAbsPosNP.setState(IPS_IDLE);
     }
 
@@ -228,6 +240,7 @@ IPState DomeSim::Move(DomeDirection dir, DomeMotionCommand operation)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 IPState DomeSim::MoveAbs(double az)
 {
+    m_MoveDirection = 0;
     targetAz = az;
 
     // Requested position is within one cycle, let's declare it done
@@ -243,6 +256,7 @@ IPState DomeSim::MoveAbs(double az)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 IPState DomeSim::MoveRel(double azDiff)
 {
+    m_MoveDirection = 0;
     targetAz = range360(DomeAbsPosNP[0].getValue() + azDiff);
 
     // Requested position is within one cycle, let's declare it done
@@ -258,11 +272,8 @@ IPState DomeSim::MoveRel(double azDiff)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 IPState DomeSim::Park()
 {
-    targetAz = DomeParamNP[0].getValue();
-    Dome::ControlShutter(SHUTTER_CLOSE);
-    Dome::MoveAbs(GetAxis1Park());
-
-    return IPS_BUSY;
+    // The shutter is closed by INDI::Dome according to the shutter park policy.
+    return MoveAbs(GetAxis1Park());
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -270,7 +281,8 @@ IPState DomeSim::Park()
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 IPState DomeSim::UnPark()
 {
-    return Dome::ControlShutter(SHUTTER_OPEN);
+    // The shutter is opened by INDI::Dome according to the shutter park policy.
+    return IPS_OK;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

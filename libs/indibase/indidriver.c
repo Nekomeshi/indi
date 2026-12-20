@@ -453,9 +453,17 @@ int dispatch(XMLEle *root, char msg[])
                     }
                     // FIXME : here decode using shared buffer
                     int bloblen = pcdatalenXMLEle(ep);
-                    // enclen is optional and not required by INDI protocol
+                    // enclen is optional and not required by INDI protocol. It is
+                    // attacker-controlled, so only let it override the decode length when
+                    // it is a positive number no larger than the base64 payload actually
+                    // present; otherwise decode exactly what pcdata holds. This keeps the
+                    // malloc and the decoder bounded by the real buffer.
                     if (el)
-                        bloblen = atoi(valuXMLAtt(el));
+                    {
+                        int enclen = atoi(valuXMLAtt(el));
+                        if (enclen > 0 && enclen <= bloblen)
+                            bloblen = enclen;
+                    }
                     assert_mem(blobs[n] = (char*)malloc(3 * bloblen / 4));
                     blobsizes[n] = from64tobits_fast(blobs[n], pcdataXMLEle(ep), bloblen);
                     names[n]     = valuXMLAtt(na);
@@ -478,7 +486,7 @@ int dispatch(XMLEle *root, char msg[])
         return (0);
     }
 
-    sprintf(msg, "Unknown command: %s", rtag);
+    snprintf(msg, MAXRBUF, "Unknown command: %s", rtag);
     return (1);
 }
 
@@ -544,17 +552,17 @@ int IUSaveDefaultConfig(const char *source_config, const char *dest_config, cons
     char configFileName[MAXRBUF], configDefaultFileName[MAXRBUF];
 
     if (source_config)
-        strncpy(configFileName, source_config, MAXRBUF);
+        snprintf(configFileName, MAXRBUF, "%s", source_config);
     else
     {
         if (getenv("INDICONFIG"))
-            strncpy(configFileName, getenv("INDICONFIG"), MAXRBUF);
+            snprintf(configFileName, MAXRBUF, "%s", getenv("INDICONFIG"));
         else
             snprintf(configFileName, MAXRBUF, "%s/.indi/%s_config.xml", getenv("HOME"), dev);
     }
 
     if (dest_config)
-        strncpy(configDefaultFileName, dest_config, MAXRBUF);
+        snprintf(configDefaultFileName, MAXRBUF, "%s", dest_config);
     else if (getenv("INDICONFIG"))
         snprintf(configDefaultFileName, MAXRBUF, "%s.default", getenv("INDICONFIG"));
     else
@@ -822,14 +830,13 @@ int IUGetConfigOnSwitchName(const char *dev, const char *property, char *name, s
         if ((property && !strcmp(property, rname)) || property == NULL)
         {
             XMLEle *oneSwitch = NULL;
-            int currentIndex = 0;
-            for (oneSwitch = nextXMLEle(root, 1); oneSwitch != NULL; oneSwitch = nextXMLEle(root, 0), currentIndex++)
+            for (oneSwitch = nextXMLEle(root, 1); oneSwitch != NULL; oneSwitch = nextXMLEle(root, 0))
             {
                 ISState s = ISS_OFF;
                 if (crackISState(pcdataXMLEle(oneSwitch), &s) == 0 && s == ISS_ON)
                 {
                     found = 0;
-                    strncpy(name, findXMLAttValu(oneSwitch, "name"), size);
+                    snprintf(name, size, "%s", findXMLAttValu(oneSwitch, "name"));
                     break;
                 }
             }
@@ -952,7 +959,7 @@ int IUGetConfigText(const char *dev, const char *property, const char *member, c
             {
                 if (!strcmp(member, findXMLAttValu(oneText, "name")))
                 {
-                    strncpy(value, pcdataXMLEle(oneText), len);
+                    snprintf(value, len, "%s", pcdataXMLEle(oneText));
                     valueFound = 1;
                     break;
                 }
@@ -997,11 +1004,11 @@ int IUPurgeConfig(const char *filename, const char *dev, char errmsg[])
     snprintf(configDir, MAXRBUF, "%s/.indi/", getenv("HOME"));
 
     if (filename)
-        strncpy(configFileName, filename, MAXRBUF);
+        snprintf(configFileName, MAXRBUF, "%s", filename);
     else
     {
         if (getenv("INDICONFIG"))
-            strncpy(configFileName, getenv("INDICONFIG"), MAXRBUF);
+            snprintf(configFileName, MAXRBUF, "%s", getenv("INDICONFIG"));
         else
             snprintf(configFileName, MAXRBUF, "%s%s_config.xml", configDir, dev);
     }
@@ -1025,11 +1032,11 @@ FILE *IUGetConfigFP(const char *filename, const char *dev, const char *mode, cha
     snprintf(configDir, MAXRBUF, "%s/.indi/", getenv("HOME"));
 
     if (filename)
-        strncpy(configFileName, filename, MAXRBUF);
+        snprintf(configFileName, MAXRBUF, "%s", filename);
     else
     {
         if (getenv("INDICONFIG"))
-            strncpy(configFileName, getenv("INDICONFIG"), MAXRBUF);
+            snprintf(configFileName, MAXRBUF, "%s", getenv("INDICONFIG"));
         else
             snprintf(configFileName, MAXRBUF, "%s%s_config.xml", configDir, dev);
     }
@@ -1043,9 +1050,9 @@ FILE *IUGetConfigFP(const char *filename, const char *dev, const char *mode, cha
         }
     }
 
-    stat(configFileName, &st);
-    /* If file is owned by root and current user is NOT root then abort */
-    if ( (st.st_uid == 0 && getuid() != 0) || (st.st_gid == 0 && getgid() != 0) )
+    /* If file is owned by root and current user is NOT root then abort. Only the owner matters: on macOS,
+     * new files take the group of their directory, so files in e.g. /tmp belong to group wheel (0). */
+    if (stat(configFileName, &st) == 0 && st.st_uid == 0 && getuid() != 0)
     {
         strncpy(errmsg,
                 "Config file is owned by root! This will lead to serious errors. To fix this, run: sudo chown -R $USER:$USER ~/.indi",

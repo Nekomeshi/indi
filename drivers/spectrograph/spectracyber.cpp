@@ -97,15 +97,14 @@ SpectraCyber::SpectraCyber()
 *****************************************************************/
 void SpectraCyber::ISGetProperties(const char *dev)
 {
-    static int propInit = 0;
+    // Load the config for the first client only, so another client connecting does not revert changes.
+    const bool firstClient = !isInitializationComplete();
 
     INDI::DefaultDevice::ISGetProperties(dev);
 
-    if (propInit == 0)
+    if (firstClient)
     {
         loadConfig();
-
-        propInit = 1;
 
         auto tProp = getText("ACTIVE_DEVICES");
 
@@ -393,7 +392,7 @@ bool SpectraCyber::ISNewText(const char *dev, const char *name, char *texts[], c
             if (!tProp.update(texts, names, n))
                 return false;
 
-            strncpy(EquatorialCoordsRNP.device, tProp[0].getText(), MAXINDIDEVICE);
+            snprintf(EquatorialCoordsRNP.device, MAXINDIDEVICE, "%s", tProp[0].getText());
 
             LOGF_INFO("Active telescope updated to %s. Please save configuration.", telescopeID->text);
 

@@ -3,7 +3,7 @@
 
     Hendrick Focuser
 
-    Copyright (C) 2020 Jasem Mutlaq (mutlaqja@ikarustech.com)
+    Copyright (C) 2020-2027 Jasem Mutlaq (mutlaqja@ikarustech.com)
 
     This library is free software; you can redistribute it and/or
     modify it under the terms of the GNU Lesser General Public
@@ -40,13 +40,14 @@ static std::unique_ptr<EFA> steelDrive(new EFA());
 /////////////////////////////////////////////////////////////////////////////
 EFA::EFA()
 {
-    setVersion(1, 2);
+    setVersion(1, 6);
 
     // Focuser Capabilities
+    // No variable speed: the EFA has no speed setting. MTR_PMSLEW_RATE / MTR_NMSLEW_RATE start a move.
     FI::SetCapability(FOCUSER_CAN_ABS_MOVE |
                       FOCUSER_CAN_REL_MOVE |
-                      FOCUSER_CAN_ABORT |
-                      FOCUSER_CAN_REVERSE |
+                      FOCUSER_CAN_ABORT    |
+                      FOCUSER_CAN_REVERSE  |
                       FOCUSER_CAN_SYNC);
 }
 
@@ -68,32 +69,55 @@ bool EFA::initProperties()
     FanStateSP[FAN_ON].fill("FAN_ON", "On", ISS_OFF);
     FanStateSP[FAN_OFF].fill("FAN_OFF", "Off", ISS_ON);
     FanStateSP.fill(getDeviceName(), "FOCUS_FAN", "Fans", FAN_TAB, IP_RW, ISR_1OFMANY, 0,
-                       IPS_IDLE);
+                    IPS_IDLE);
 
     // Fan Control Mode
     FanControlSP[FAN_MANUAL].fill("FAN_MANUAL", "Manual", ISS_ON);
     FanControlSP[FAN_AUTOMATIC_ABSOLUTE].fill("FAN_AUTOMATIC_ABSOLUTE", "Auto. Absolute", ISS_OFF);
     FanControlSP[FAN_AUTOMATIC_RELATIVE].fill("FAN_AUTOMATIC_RELATIVE", "Auto. Relative", ISS_OFF);
     FanControlSP.fill(getDeviceName(), "FOCUS_FAN_CONTROL", "Control Mode", FAN_TAB, IP_RW,
-                       ISR_1OFMANY, 0, IPS_IDLE);
+                      ISR_1OFMANY, 0, IPS_IDLE);
 
     // Fan Control Parameters
     FanControlNP[FAN_MAX_ABSOLUTE].fill("FAN_MAX_ABSOLUTE", "Max Primary (c)", "%.2f", 0, 50., 5., 25.);
     FanControlNP[FAN_MAX_RELATIVE].fill("FAN_MAX_RELATIVE", "Max Relative (c)", "%.2f", 0., 30., 1., 2.5);
     FanControlNP[FAN_DEADZONE].fill("FAN_DEADZONE", "Deadzone (c)", "%.2f", 0.1, 10, 0.5, 0.5);
     FanControlNP.fill(getDeviceName(), "FOCUS_FAN_PARAMS", "Control Params",
-                       FAN_TAB, IP_RW, 0, IPS_IDLE);
+                      FAN_TAB, IP_RW, 0, IPS_IDLE);
 
     // Fan Off on Disconnect
     FanDisconnectSP[FAN_OFF_ON_DISCONNECT].fill("FAN_OFF_ON_DISCONNECT", "Switch Off", ISS_ON);
     FanDisconnectSP.fill(getDeviceName(), "FOCUS_FAN_DISCONNECT", "On Disconnect", FAN_TAB,
-                       IP_RW, ISR_NOFMANY, 0, IPS_IDLE);
+                         IP_RW, ISR_NOFMANY, 0, IPS_IDLE);
 
     // Calibration Control
     CalibrationStateSP[CALIBRATION_ON].fill("CALIBRATION_ON", "Calibrated", ISS_OFF);
     CalibrationStateSP[CALIBRATION_OFF].fill("CALIBRATION_OFF", "Not Calibrated", ISS_ON);
     CalibrationStateSP.fill(getDeviceName(), "FOCUS_CALIBRATION", "Calibration",
-                       MAIN_CONTROL_TAB, IP_RW, ISR_1OFMANY, 0, IPS_IDLE);
+                            MAIN_CONTROL_TAB, IP_RW, ISR_1OFMANY, 0, IPS_IDLE);
+
+    // Approach Direction: determines from which direction the focuser always reaches a target.
+    // This provides consistent positioning and effective hardware-level backlash compensation.
+    ApproachDirectionSP[APPROACH_POSITIVE].fill("APPROACH_POSITIVE", "Positive (Outward)", ISS_ON);
+    ApproachDirectionSP[APPROACH_NEGATIVE].fill("APPROACH_NEGATIVE", "Negative (Inward)", ISS_OFF);
+    ApproachDirectionSP.fill(getDeviceName(), "FOCUS_APPROACH", "Approach Direction",
+                             OPTIONS_TAB, IP_RW, ISR_1OFMANY, 0, IPS_IDLE);
+
+    // Stop Detection: enables hardware end-of-travel limit-switch detection.
+    StopDetectSP[STOP_DETECT_ON].fill("STOP_DETECT_ON", "Enabled", ISS_ON);
+    StopDetectSP[STOP_DETECT_OFF].fill("STOP_DETECT_OFF", "Disabled", ISS_OFF);
+    StopDetectSP.fill(getDeviceName(), "FOCUS_STOP_DETECT", "Stop Detection",
+                      OPTIONS_TAB, IP_RW, ISR_1OFMANY, 0, IPS_IDLE);
+
+    // Steps per micron: converts the encoder position to microns of focuser travel.
+    StepsPerMicronNP[0].fill("STEPS_PER_MICRON", "Steps/Micron", "%.3f", 0.1, 10000., 1., DEFAULT_STEPS_PER_MICRON);
+    StepsPerMicronNP.fill(getDeviceName(), "FOCUS_STEPS_PER_MICRON", "Conversion",
+                          OPTIONS_TAB, IP_RW, 60, IPS_IDLE);
+
+    // Position in microns
+    MicronPositionNP[0].fill("MICRON_POSITION", "Microns", "%.2f", 0, 1e8, 0., 0.);
+    MicronPositionNP.fill(getDeviceName(), "FOCUS_MICRON_POSITION", "Position",
+                          MAIN_CONTROL_TAB, IP_RO, 0, IPS_IDLE);
 
     // Setup limits
     FocusMaxPosNP[0].setValue(1e7);
@@ -113,10 +137,6 @@ bool EFA::initProperties()
     serialConnection->setDefaultBaudRate(Connection::Serial::B_19200);
     setDefaultPollingPeriod(500);
 
-    // Lower RTS so serial port not monopolized and hand controller can work
-    int bits = TIOCM_RTS;
-    (void) ioctl(PortFD, TIOCMBIC, &bits);
-
     return true;
 }
 
@@ -131,6 +151,11 @@ bool EFA::updateProperties()
     {
         getStartupValues();
 
+        // Load the saved conversion before the position in microns is first calculated
+        StepsPerMicronNP.load();
+        updateMicronPosition(false);
+        defineProperty(MicronPositionNP);
+
         defineProperty(InfoTP);
         defineProperty(CalibrationStateSP);
 
@@ -141,9 +166,15 @@ bool EFA::updateProperties()
         defineProperty(FanDisconnectSP);
 
         defineProperty(TemperatureNP);
+
+        // Options
+        defineProperty(ApproachDirectionSP);
+        defineProperty(StopDetectSP);
+        defineProperty(StepsPerMicronNP);
     }
     else
     {
+        deleteProperty(MicronPositionNP);
         deleteProperty(InfoTP);
         deleteProperty(CalibrationStateSP);
 
@@ -153,6 +184,10 @@ bool EFA::updateProperties()
         deleteProperty(FanDisconnectSP);
 
         deleteProperty(TemperatureNP);
+
+        deleteProperty(ApproachDirectionSP);
+        deleteProperty(StopDetectSP);
+        deleteProperty(StepsPerMicronNP);
     }
 
     return true;
@@ -175,6 +210,11 @@ bool EFA::Disconnect()
 bool EFA::Handshake()
 {
     std::string version;
+
+    // Lower RTS so the serial port is not monopolized and the hand controller can work.
+    // This must be done AFTER the port is open (i.e. here in Handshake, not in initProperties).
+    int bits = TIOCM_RTS;
+    (void) ioctl(PortFD, TIOCMBIC, &bits);
 
     uint8_t cmd[DRIVER_LEN] = {0}, res[DRIVER_LEN] = {0}, len = 6;
 
@@ -289,6 +329,68 @@ bool EFA::ISNewSwitch(const char *dev, const char *name, ISState *states, char *
             FanDisconnectSP.apply();
             return true;
         }
+        // Approach Direction
+        else if (ApproachDirectionSP.isNameMatch(name))
+        {
+            const bool positiveApproach =
+                strcmp(ApproachDirectionSP[APPROACH_POSITIVE].getName(), IUFindOnSwitchName(states, names, n)) == 0;
+
+            // Skip redundant hardware write if the requested direction already matches
+            // what was read from hardware at startup (getStartupValues→readApproachDirection).
+            const bool currentPositive = (ApproachDirectionSP[APPROACH_POSITIVE].getState() == ISS_ON);
+            if (positiveApproach == currentPositive)
+            {
+                LOGF_DEBUG("Approach direction already %s; skipping hardware command.",
+                           positiveApproach ? "Positive (Outward)" : "Negative (Inward)");
+                ApproachDirectionSP.setState(IPS_OK);
+                ApproachDirectionSP.apply();
+                return true;
+            }
+
+            if (setApproachDirection(positiveApproach ? 0 : 1))
+            {
+                ApproachDirectionSP.update(states, names, n);
+                ApproachDirectionSP.setState(IPS_OK);
+                LOGF_INFO("Approach direction set to %s.", positiveApproach ? "Positive (Outward)" : "Negative (Inward)");
+            }
+            else
+            {
+                ApproachDirectionSP.setState(IPS_ALERT);
+            }
+            ApproachDirectionSP.apply();
+            return true;
+        }
+        // Stop Detection
+        else if (StopDetectSP.isNameMatch(name))
+        {
+            const bool enabled =
+                strcmp(StopDetectSP[STOP_DETECT_ON].getName(), IUFindOnSwitchName(states, names, n)) == 0;
+
+            // Skip redundant hardware write if the requested state already matches
+            // what was read from hardware at startup (getStartupValues→readStopDetect).
+            const bool currentEnabled = (StopDetectSP[STOP_DETECT_ON].getState() == ISS_ON);
+            if (enabled == currentEnabled)
+            {
+                LOGF_DEBUG("Stop detection already %s; skipping hardware command.",
+                           enabled ? "enabled" : "disabled");
+                StopDetectSP.setState(IPS_OK);
+                StopDetectSP.apply();
+                return true;
+            }
+
+            if (setStopDetect(enabled))
+            {
+                StopDetectSP.update(states, names, n);
+                StopDetectSP.setState(IPS_OK);
+                LOGF_INFO("Stop detection %s.", enabled ? "enabled" : "disabled");
+            }
+            else
+            {
+                StopDetectSP.setState(IPS_ALERT);
+            }
+            StopDetectSP.apply();
+            return true;
+        }
     }
 
     return INDI::Focuser::ISNewSwitch(dev, name, states, names, n);
@@ -307,6 +409,23 @@ bool EFA::ISNewNumber(const char *dev, const char *name, double values[], char *
             FanControlNP.update(values, names, n);
             FanControlNP.setState(IPS_OK);
             FanControlNP.apply();
+            return true;
+        }
+        // Steps per micron
+        else if (StepsPerMicronNP.isNameMatch(name))
+        {
+            if (StepsPerMicronNP.update(values, names, n))
+            {
+                StepsPerMicronNP.setState(IPS_OK);
+                StepsPerMicronNP.apply();
+                updateMicronPosition(isConnected());
+                saveConfig(StepsPerMicronNP);
+            }
+            else
+            {
+                StepsPerMicronNP.setState(IPS_ALERT);
+                StepsPerMicronNP.apply();
+            }
             return true;
         }
     }
@@ -383,6 +502,18 @@ IPState EFA::MoveRelFocuser(FocusDirection dir, uint32_t ticks)
 }
 
 /////////////////////////////////////////////////////////////////////////////
+/// Abort Focuser
+/// Stops any in-progress motion by commanding a GOTO to the current position.
+/////////////////////////////////////////////////////////////////////////////
+bool EFA::AbortFocuser()
+{
+    // Re-read current position to make sure we have the latest value
+    readPosition();
+    uint32_t currentPos = static_cast<uint32_t>(FocusAbsPosNP[0].getValue());
+    return MoveAbsFocuser(currentPos) != IPS_ALERT;
+}
+
+/////////////////////////////////////////////////////////////////////////////
 ///
 /////////////////////////////////////////////////////////////////////////////
 void EFA::TimerHit()
@@ -400,6 +531,10 @@ void EFA::TimerHit()
         bool aboveThreshold = false;
         for (size_t i = 0; i < TemperatureNP.count(); i++)
         {
+            // Skip invalid sentinel temperature values
+            if (std::fabs(TemperatureNP[i].getValue() - TEMPERATURE_INVALID) < 0.1)
+                continue;
+
             if (std::fabs(TemperatureNP[i].getValue() - m_LastTemperature[i]) > TEMPERATURE_THRESHOLD)
             {
                 aboveThreshold = true;
@@ -419,24 +554,33 @@ void EFA::TimerHit()
             // Check if we need to do automatic regulation of fan
             if (FanControlSP[FAN_AUTOMATIC_ABSOLUTE].getState() == ISS_ON)
             {
-                // Adjust delta for deadzone
-                double min_delta = FanControlNP[FAN_MAX_ABSOLUTE].getValue() - FanControlNP[FAN_DEADZONE].getValue();
-                double max_delta = FanControlNP[FAN_MAX_ABSOLUTE].getValue() + FanControlNP[FAN_DEADZONE].getValue();
+                // Only regulate if primary temperature is valid
+                if (std::fabs(TemperatureNP[TEMPERATURE_PRIMARY].getValue() - TEMPERATURE_INVALID) > 0.1)
+                {
+                    // Adjust delta for deadzone
+                    double min_delta = FanControlNP[FAN_MAX_ABSOLUTE].getValue() - FanControlNP[FAN_DEADZONE].getValue();
+                    double max_delta = FanControlNP[FAN_MAX_ABSOLUTE].getValue() + FanControlNP[FAN_DEADZONE].getValue();
 
-                turnOn = TemperatureNP[TEMPERATURE_PRIMARY].getValue() > max_delta;
-                turnOff = TemperatureNP[TEMPERATURE_PRIMARY].getValue() < min_delta;
+                    turnOn = TemperatureNP[TEMPERATURE_PRIMARY].getValue() > max_delta;
+                    turnOff = TemperatureNP[TEMPERATURE_PRIMARY].getValue() < min_delta;
+                }
             }
             else if (FanControlSP[FAN_AUTOMATIC_RELATIVE].getState() == ISS_ON)
             {
-                // Temperature delta
-                double tDiff = TemperatureNP[TEMPERATURE_PRIMARY].getValue() - TemperatureNP[TEMPERATURE_AMBIENT].getValue();
-                // Adjust delta for deadzone
-                double min_delta = FanControlNP[FAN_MAX_RELATIVE].getValue() - FanControlNP[FAN_DEADZONE].getValue();
-                double max_delta = FanControlNP[FAN_MAX_RELATIVE].getValue() + FanControlNP[FAN_DEADZONE].getValue();
+                // Only regulate if both temperatures are valid
+                if (std::fabs(TemperatureNP[TEMPERATURE_PRIMARY].getValue() - TEMPERATURE_INVALID) > 0.1 &&
+                        std::fabs(TemperatureNP[TEMPERATURE_AMBIENT].getValue() - TEMPERATURE_INVALID) > 0.1)
+                {
+                    // Temperature delta
+                    double tDiff = TemperatureNP[TEMPERATURE_PRIMARY].getValue() - TemperatureNP[TEMPERATURE_AMBIENT].getValue();
+                    // Adjust delta for deadzone
+                    double min_delta = FanControlNP[FAN_MAX_RELATIVE].getValue() - FanControlNP[FAN_DEADZONE].getValue();
+                    double max_delta = FanControlNP[FAN_MAX_RELATIVE].getValue() + FanControlNP[FAN_DEADZONE].getValue();
 
-                // Check if we need to turn off/on fan
-                turnOn = tDiff > max_delta;
-                turnOff = tDiff < min_delta;
+                    // Check if we need to turn off/on fan
+                    turnOn = tDiff > max_delta;
+                    turnOff = tDiff < min_delta;
+                }
             }
 
             if (isFanOn && turnOff)
@@ -477,18 +621,11 @@ void EFA::TimerHit()
         FocusAbsPosNP.apply();
     }
 
+    updateMicronPosition();
+
     IN_TIMER = false;
 
     SetTimer(getCurrentPollingPeriod());
-}
-
-
-/////////////////////////////////////////////////////////////////////////////
-///
-/////////////////////////////////////////////////////////////////////////////
-bool EFA::AbortFocuser()
-{
-    return false;
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -537,6 +674,11 @@ bool EFA::saveConfigItems(FILE * fp)
     if (FanControlNP.getState() == IPS_OK)
         FanControlNP.save(fp);
     FanDisconnectSP.save(fp);
+    StepsPerMicronNP.save(fp);
+    // ApproachDirectionSP and StopDetectSP are stored in hardware EEPROM.
+    // They are read back at startup via getStartupValues() and should not
+    // be saved to or restored from config to avoid sending redundant
+    // configuration commands that could trigger focuser movement.
     return true;
 }
 
@@ -549,6 +691,8 @@ void EFA::getStartupValues()
     readCalibrationState();
     readFanState();
     readTemperature();
+    readApproachDirection();
+    readStopDetect();
 
     if (readMaxSlewLimit())
     {
@@ -566,6 +710,24 @@ void EFA::getStartupValues()
         FocusAbsPosNP.updateMinMax();
         FocusMaxPosNP.updateMinMax();
     }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Update position in microns
+/// Follows the encoder position and its state, so it also tracks sync and a change of the conversion.
+/////////////////////////////////////////////////////////////////////////////
+void EFA::updateMicronPosition(bool notify)
+{
+    const double microns = FocusAbsPosNP[0].getValue() / StepsPerMicronNP[0].getValue();
+    const IPState state = (FocusAbsPosNP.getState() == IPS_BUSY) ? IPS_BUSY : IPS_OK;
+
+    if (std::fabs(microns - MicronPositionNP[0].getValue()) < 1e-6 && state == MicronPositionNP.getState())
+        return;
+
+    MicronPositionNP[0].setValue(microns);
+    MicronPositionNP.setState(state);
+    if (notify)
+        MicronPositionNP.apply();
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -625,6 +787,9 @@ int EFA::readPacket(int fd, uint8_t *buf, int nbytes, int timeout, int *nbytes_r
             char errstr[MAXRBUF] = {0};
             tty_error_msg(rc, errstr, MAXRBUF);
             LOGF_DEBUG("Looking for SOM (%02X); found %s", DRIVER_SOM, errstr);
+            // Only keep scanning past non-SOM bytes. A timeout means nothing more is coming,
+            // so waiting out the timeout again would just block the driver for longer.
+            break;
         }
     }
     if (rc != TTY_OK || read_bytes != 1 || buf[0] != DRIVER_SOM)
@@ -720,9 +885,14 @@ bool EFA::sendCommand(const uint8_t * cmd, uint8_t *res, uint32_t cmd_len, uint3
             usleep(100000);
         }
 
-        if (rc < 0 || (bits & TIOCM_CTS) != 0)
+        if (rc < 0)
         {
-            LOGF_ERROR("CTS timed out: %s", strerror(errno));
+            LOGF_ERROR("Failed to read CTS state: %s", strerror(errno));
+            return false;
+        }
+        else if ((bits & TIOCM_CTS) != 0)
+        {
+            LOG_ERROR("CTS timed out: serial bus is still busy.");
             return false;
         }
 
@@ -734,6 +904,8 @@ bool EFA::sendCommand(const uint8_t * cmd, uint8_t *res, uint32_t cmd_len, uint3
         {
             LOGF_DEBUG("CMD: %s", hexbuf);
         }
+        // Discard any stale input so a late response to an earlier command is not taken as ours
+        tcflush(PortFD, TCIFLUSH);
         rc = writeBytes(PortFD, cmd, cmd_len, &nbytes_written);
 
         if (rc != TTY_OK)
@@ -855,7 +1027,111 @@ bool EFA::readMaxSlewLimit()
     }
 
     return false;
+}
 
+/////////////////////////////////////////////////////////////////////////////
+/// Read Approach Direction
+/////////////////////////////////////////////////////////////////////////////
+bool EFA::readApproachDirection()
+{
+    uint8_t cmd[DRIVER_LEN] = {0}, res[DRIVER_LEN] = {0}, len = 6;
+
+    cmd[0] = DRIVER_SOM;
+    cmd[1] = 0x03;
+    cmd[2] = DEVICE_PC;
+    cmd[3] = DEVICE_FOC;
+    cmd[4] = MTR_GET_APPROACH_DIRECTION;
+    cmd[5] = calculateCheckSum(cmd, len);
+
+    if (!validateLengths(cmd, len))
+        return false;
+
+    if (!sendCommand(cmd, res, len, DRIVER_LEN))
+        return false;
+
+    // 0 = positive (outward) approach, 1 = negative (inward) approach
+    bool positiveApproach = (res[5] == 0);
+    ApproachDirectionSP[APPROACH_POSITIVE].setState(positiveApproach ? ISS_ON : ISS_OFF);
+    ApproachDirectionSP[APPROACH_NEGATIVE].setState(positiveApproach ? ISS_OFF : ISS_ON);
+
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Set Approach Direction
+/// direction = 0: positive (outward) approach
+/// direction = 1: negative (inward) approach
+/////////////////////////////////////////////////////////////////////////////
+bool EFA::setApproachDirection(uint8_t direction)
+{
+    uint8_t cmd[DRIVER_LEN] = {0}, res[DRIVER_LEN] = {0}, len = 7;
+
+    cmd[0] = DRIVER_SOM;
+    cmd[1] = 0x04;
+    cmd[2] = DEVICE_PC;
+    cmd[3] = DEVICE_FOC;
+    cmd[4] = MTR_APPROACH_DIRECTION;
+    cmd[5] = direction;
+    cmd[6] = calculateCheckSum(cmd, len);
+
+    if (!validateLengths(cmd, len))
+        return false;
+
+    if (!sendCommand(cmd, res, len, DRIVER_LEN))
+        return false;
+
+    return (res[5] == 1);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Read Stop Detect State
+/////////////////////////////////////////////////////////////////////////////
+bool EFA::readStopDetect()
+{
+    uint8_t cmd[DRIVER_LEN] = {0}, res[DRIVER_LEN] = {0}, len = 6;
+
+    cmd[0] = DRIVER_SOM;
+    cmd[1] = 0x03;
+    cmd[2] = DEVICE_PC;
+    cmd[3] = DEVICE_FOC;
+    cmd[4] = MTR_GET_STOP_DETECT;
+    cmd[5] = calculateCheckSum(cmd, len);
+
+    if (!validateLengths(cmd, len))
+        return false;
+
+    if (!sendCommand(cmd, res, len, DRIVER_LEN))
+        return false;
+
+    bool enabled = (res[5] == 1);
+    StopDetectSP[STOP_DETECT_ON].setState(enabled ? ISS_ON : ISS_OFF);
+    StopDetectSP[STOP_DETECT_OFF].setState(enabled ? ISS_OFF : ISS_ON);
+
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Set Stop Detect State
+/////////////////////////////////////////////////////////////////////////////
+bool EFA::setStopDetect(bool enabled)
+{
+    uint8_t cmd[DRIVER_LEN] = {0}, res[DRIVER_LEN] = {0}, len = 7;
+
+    cmd[0] = DRIVER_SOM;
+    cmd[1] = 0x04;
+    cmd[2] = DEVICE_PC;
+    cmd[3] = DEVICE_FOC;
+    cmd[4] = MTR_STOP_DETECT;
+    cmd[5] = enabled ? 1 : 0;
+    cmd[6] = calculateCheckSum(cmd, len);
+
+    if (!validateLengths(cmd, len))
+        return false;
+
+    if (!sendCommand(cmd, res, len, DRIVER_LEN))
+        return false;
+
+    return (res[5] == 1);
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -907,6 +1183,7 @@ bool EFA::setFanEnabled(bool enabled)
 
 /////////////////////////////////////////////////////////////////////////////
 /// Get Fan State
+/// The hardware returns 1 when the fan is running, 0 when it is stopped.
 /////////////////////////////////////////////////////////////////////////////
 bool EFA::readFanState()
 {
@@ -925,7 +1202,8 @@ bool EFA::readFanState()
     if (!sendCommand(cmd, res, len, DRIVER_LEN))
         return false;
 
-    bool enabled = (res[5] == 0);
+    // Protocol: 1 = fan is ON, 0 = fan is OFF (consistent with FANS_SET command)
+    bool enabled = (res[5] == 1);
 
     FanStateSP[FAN_ON].setState(enabled ? ISS_ON : ISS_OFF);
     FanStateSP[FAN_OFF].setState(enabled ? ISS_OFF : ISS_ON);
@@ -989,6 +1267,8 @@ bool EFA::readCalibrationState()
 
 /////////////////////////////////////////////////////////////////////////////
 /// Get Temperature
+/// Reads primary (sensor 0) and ambient (sensor 1) temperatures.
+/// When a sensor returns 0x7F/0x7F the temperature is invalid and is skipped.
 /////////////////////////////////////////////////////////////////////////////
 bool EFA::readTemperature()
 {
@@ -1010,7 +1290,18 @@ bool EFA::readTemperature()
         if (!sendCommand(cmd, res, len, DRIVER_LEN))
             return false;
 
-        TemperatureNP[i].setValue(calculateTemperature(res[5], res[6]));
+        double temperature = calculateTemperature(res[5], res[6]);
+
+        if (std::fabs(temperature - TEMPERATURE_INVALID) < 0.1)
+        {
+            // Sensor reports invalid data (0x7F 0x7F) — mark as alert but do not update the value
+            LOGF_DEBUG("Temperature sensor %d returned invalid data.", i);
+            TemperatureNP.setState(IPS_ALERT);
+        }
+        else
+        {
+            TemperatureNP[i].setValue(temperature);
+        }
     }
 
     return true;
@@ -1022,7 +1313,7 @@ bool EFA::readTemperature()
 double EFA::calculateTemperature(uint8_t byte2, uint8_t byte3)
 {
     if (byte2 == 0x7F && byte3 == 0x7F)
-        return -100;
+        return TEMPERATURE_INVALID;
 
     int raw_temperature = byte3 << 8 | byte2;
     if (raw_temperature & 0x8000)

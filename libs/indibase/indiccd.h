@@ -584,6 +584,9 @@ class CCD : public DefaultDevice, GuiderInterface
         // Rotator Angle
         double RotatorAngle;
 
+        // Native absolute rotator position
+        double RotatorPosition;
+
         // JJ ed 2019-12-10 current focuser position
         long FocuserPos;
         double FocuserTemp;
@@ -599,6 +602,14 @@ class CCD : public DefaultDevice, GuiderInterface
         double m_TargetTemperature {0};
         INDI::Timer m_TemperatureCheckTimer;
         INDI::ElapsedTimer m_TemperatureElapsedTimer;
+        // Tracking for warming-up stabilization detection (can't heat above ambient)
+        double m_TemperatureStabilizationValue {0};
+        INDI::ElapsedTimer m_TemperatureStabilizationTimer;
+        // Temperature when the ramp was initiated, used to compute expected ramp duration
+        double m_InitialRampTemperature {0};
+        // Total time since the ramp was initiated. Unlike m_TemperatureElapsedTimer, this is not
+        // restarted on every ramp step.
+        INDI::ElapsedTimer m_TemperatureRampTimer;
 
         // Threading
         std::mutex ccdBufferLock;

@@ -21,6 +21,9 @@
 #include "indiguiderinterface.h"
 #include "inditelescope.h"
 #include "scopesim_helper.h"
+#include "alignment/AlignmentSubsystemForDrivers.h"
+
+#include <random>
 
 #define USE_SIM_TAB
 
@@ -39,7 +42,8 @@
  *
  * @author Jasem Mutlaq
  */
-class ScopeSim : public INDI::Telescope, public INDI::GuiderInterface
+class ScopeSim : public INDI::Telescope, public INDI::GuiderInterface,
+                 public INDI::AlignmentSubsystem::AlignmentSubsystemForDrivers
 {
     public:
         ScopeSim();
@@ -70,6 +74,7 @@ class ScopeSim : public INDI::Telescope, public INDI::GuiderInterface
         virtual IPState GuideWest(uint32_t ms) override;
 
         virtual bool SetTrackMode(uint8_t mode) override;
+        virtual bool SetMountType(TelescopeMountType type) override;
         virtual bool SetTrackEnabled(bool enabled) override;
         virtual bool SetTrackRate(double raRate, double deRate) override;
 
@@ -82,6 +87,7 @@ class ScopeSim : public INDI::Telescope, public INDI::GuiderInterface
         virtual bool SetCurrentPark() override;
         virtual bool SetDefaultPark() override;
         virtual bool updateLocation(double latitude, double longitude, double elevation) override;
+        virtual bool updateTime(ln_date *utc, double utc_offset) override;
 
         // Home
         virtual IPState ExecuteHomeAction(TelescopeHomeAction action) override;
@@ -91,16 +97,23 @@ class ScopeSim : public INDI::Telescope, public INDI::GuiderInterface
     private:
         double m_currentRA { 0 };
         double m_currentDEC { 90 };
-        double m_currentAz { 180 };
+        double m_currentAz { 180 };  // INDI Az convention: 0=North, increasing eastward
         double m_currentAlt { 0 };
         double m_targetRA { 0 };
         double m_targetDEC { 0 };
-        double m_sinLat, m_cosLat;
-
         /// used by GoTo and Park
         void StartSlew(double ra, double dec, TelescopeStatus status);
 
-        // bool forceMeridianFlip { false }; // #PS: unused
+        /// Decompose a celestial N/S/E/W guide pulse into Az/Alt axis motion
+        /// via the parallactic angle, for ALTAZ mount guiding.
+        void guideAltAzDecomposed(double dNS, double dEW, uint32_t ms);
+
+        /// Compute m_currentRA/DEC from axis positions, then apply any INDI alignment correction.
+        void updateCurrentCoordsFromAxes();
+
+        /// Set m_targetRA/DEC from raw axis positions (for ALTAZ tracking servo consistency).
+        void setTargetFromAxisPosition(Angle primary, Angle secondary);
+
         unsigned int DBG_SCOPE { 0 };
 
         int mcRate = 0;
@@ -111,18 +124,19 @@ class ScopeSim : public INDI::Telescope, public INDI::GuiderInterface
         bool guidingNS = false;
         bool guidingEW = false;
 
-        uint32_t applyDecBacklash(double rate, uint32_t ms);
-        uint32_t backlashComputation(uint32_t ms);
+        /// Apply the simulated guiding errors of one axis (RA_AXIS or DEC_AXIS) to a guide pulse:
+        /// dropped pulses, duration jitter, backlash on direction reversal and a rate error.
+        /// Scales rate in place and returns the effective pulse duration in ms.
+        uint32_t applyGuideErrors(int axis, double &rate, uint32_t ms);
 
-        // In milliseconds. Doesn't depend on guide rate.
-        uint32_t m_DecGuideBacklashMs { 30 };
-        // True if last dec guide pulse was north. Actually a little more complicated
-        // than that because of pier side...
-        bool m_GuideDecLastNorth = false;
-        // Will be between 0 and decGuideBacklash. When guide pulses change directions,
+        // True if the last guide pulse moved the axis in the positive direction, per axis.
+        // For DEC this is a little more complicated than north because of pier side...
+        bool m_GuideLastPositive[2] { false, false };
+        // Will be between 0 and the axis backlash. When guide pulses change directions,
         // a pulse may not completely clear the backlash. This is how much is left
         // after that pulse.
-        uint32_t m_DecGuideRemainingBacklash { 0 };
+        uint32_t m_GuideRemainingBacklash[2] { 0, 0 };
+        std::mt19937 m_GuideRng { std::random_device{}() };
 
         INDI::PropertyNumber GuideRateNP {2};
         enum
@@ -140,19 +154,19 @@ class ScopeSim : public INDI::Telescope, public INDI::GuiderInterface
         int m_MountType {-1};
 
         Alignment alignment;
+
+        // Parabolic Alt-Az tracking window: three sky positions bracketing the current time,
+        // used to fit a 2nd-order polynomial for axis rate prediction.
+        INDI::IHorizontalCoordinates m_TrackingWindowCoords[3] {};
+        bool   m_IsPipelinePrimed { false };
+        double m_LastTrackingRA  { 0 };
+        double m_LastTrackingDec { 0 };
+
         bool updateMountAndPierSide();
 
 #ifdef USE_SIM_TAB
         // Simulator Tab properties
-        // Scope type and alignment
-        INDI::PropertySwitch mountTypeSP {3};
-        enum
-        {
-            ALTAZ,
-            EQ_FORK,
-            EQ_GEM
-        };
-
+        // Scope type and alignment use the standard TELESCOPE_MOUNT_TYPE property (MountTypeSP).
         INDI::PropertySwitch simPierSideSP {2};
         enum
         {
@@ -179,13 +193,37 @@ class ScopeSim : public INDI::Telescope, public INDI::GuiderInterface
         };
 
         INDI::PropertyNumber flipHourAngleNP {1};
-        INDI::PropertyNumber decBacklashNP {1};
+        // Per axis guiding errors. Element index is the error type + RA_AXIS/DEC_AXIS.
+        INDI::PropertyNumber guideErrorsNP {8};
+        enum
+        {
+            GE_BACKLASH_RA = 0,
+            GE_RATE_RA     = 2,
+            GE_JITTER_RA   = 4,
+            GE_DROP_RA     = 6
+        };
 
         INDI::PropertyText PACDeviceTP {1};
         double m_snoopedAzError { 0 };
         double m_snoopedAltError { 0 };
+        // Fraction of each requested move the PAC really makes (CORRECTION_GAIN of the PAC simulator)
+        double m_snoopedGain { 1.0 };
+        // True while the PAC reports a move in progress, so each move is applied once
+        bool m_PACMoveActive { false };
+
+        /** @brief Move the polar axis (MM_MA, MM_ME) by the PAC move that has just started. */
+        void applyPACCorrection();
 
 #endif
+
+        /** @brief Publish the true pointing (EQUATORIAL_PE) for the current axis positions. */
+        void publishTruePointing();
+
+        // True pointing position (Wallace errors applied) published as EQUATORIAL_PE so the
+        // CCD simulator can generate star fields at the physically-correct sky position while
+        // EQUATORIAL_EOD_COORD carries the raw encoder position for the INDI alignment module.
+        INDI::PropertyNumber EqPENP {2};
+        enum { PE_RA = 0, PE_DEC = 1 };
 
 };
 

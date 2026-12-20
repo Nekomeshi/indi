@@ -35,6 +35,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110 - 1301  USA
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
 
 #if defined(_MSC_VER)
 #define snprintf _snprintf
@@ -258,21 +259,29 @@ XMLEle **parseXMLChunk(LilXML *lp, char *buf, int size, char ynot[])
                 XMLAtt *blenatt = findXMLAtt(lp->ce, "enclen");
                 if (blenatt)
                 {
-                    int blen;
-                    sscanf(valuXMLAtt(blenatt), "%d", &blen);
-
-                    // Add room for those '\n' on every 72 character line + extra half-full line.
-                    blen += (blen / 72) + 1;
-
-                    lp->ce->pcdata.s  = (char *)moremem(lp->ce->pcdata.s, blen);
-                    lp->ce->pcdata.sm = blen; // always set sm
-
-                    if (size <= blen - lp->ce->pcdata.sl)
+                    int blen = 0;
+                    // enclen is attacker-controlled and only a sizing hint: trust it to
+                    // preallocate the BLOB buffer only when it is a valid positive number
+                    // that does not overflow once we add the base64 newline slack, and never
+                    // let it shrink the buffer below what we have already buffered. Anything
+                    // else (missing/garbage/negative/too-small/too-large) falls through to the
+                    // safe, incremental parse path below, which grows the buffer as needed.
+                    if (sscanf(valuXMLAtt(blenatt), "%d", &blen) == 1 && blen > 0 &&
+                            blen <= INT_MAX - (blen / 72) - 1)
                     {
-                        memcpy((void *)(lp->ce->pcdata.s + lp->ce->pcdata.sl), (const void *)buf, size);
-                        lp->ce->pcdata.sl += size;
-                        lp->inblob = 1;
-                        return nodes;
+                        // Add room for those '\n' on every 72 character line + extra half-full line.
+                        blen += (blen / 72) + 1;
+
+                        if (blen > lp->ce->pcdata.sm && size <= blen - lp->ce->pcdata.sl)
+                        {
+                            lp->ce->pcdata.s  = (char *)moremem(lp->ce->pcdata.s, blen);
+                            lp->ce->pcdata.sm = blen;
+
+                            memcpy((void *)(lp->ce->pcdata.s + lp->ce->pcdata.sl), (const void *)buf, size);
+                            lp->ce->pcdata.sl += size;
+                            lp->inblob = 1;
+                            return nodes;
+                        }
                     }
                 }
 #endif
@@ -299,7 +308,7 @@ XMLEle **parseXMLChunk(LilXML *lp, char *buf, int size, char ynot[])
         /* EOF? */
         if (newc == 0)
         {
-            sprintf(ynot, "Line %d: early XML EOF", lp->ln);
+            snprintf(ynot, XML_ERROR_SIZE, "Line %d: early XML EOF", lp->ln);
             initParser(lp);
             curr++;
             continue;
@@ -393,7 +402,7 @@ XMLEle *readXMLEle(LilXML *lp, int newc, char ynot[])
     /* EOF? */
     if (newc == 0)
     {
-        sprintf(ynot, "Line %d: early XML EOF", lp->ln);
+        snprintf(ynot, XML_ERROR_SIZE, "Line %d: early XML EOF", lp->ln);
         initParser(lp);
         return (NULL);
     }
@@ -479,7 +488,7 @@ XMLEle *parseXML(char buf[], char ynot[])
 XMLEle *cloneXMLEle(XMLEle *ep)
 {
     char *buf;
-    char ynot[1024];
+    char ynot[XML_ERROR_SIZE];
     XMLEle *newep;
 
     buf = (char*)(*mymalloc)(sprlXMLEle(ep, 0) + 1);
@@ -1083,7 +1092,7 @@ static int oneXMLchar(LilXML *lp, int c, char ynot[])
             }
             else if (!isspace(c))
             {
-                sprintf(ynot, "Line %d: Bogus tag char %c", lp->ln, c);
+                snprintf(ynot, XML_ERROR_SIZE, "Line %d: Bogus tag char %c", lp->ln, c);
                 return (-1);
             }
             break;
@@ -1112,7 +1121,7 @@ static int oneXMLchar(LilXML *lp, int c, char ynot[])
             }
             else if (!isspace(c))
             {
-                sprintf(ynot, "Line %d: Bogus leading attr name char: %c", lp->ln, c);
+                snprintf(ynot, XML_ERROR_SIZE, "Line %d: Bogus leading attr name char: %c", lp->ln, c);
                 return (-1);
             }
             break;
@@ -1127,7 +1136,7 @@ static int oneXMLchar(LilXML *lp, int c, char ynot[])
             }
             else
             {
-                sprintf(ynot, "Line %d: Bogus char %c before >", lp->ln, c);
+                snprintf(ynot, XML_ERROR_SIZE, "Line %d: Bogus char %c before >", lp->ln, c);
                 return (-1);
             }
             break;
@@ -1139,7 +1148,7 @@ static int oneXMLchar(LilXML *lp, int c, char ynot[])
                 lp->cs = LOOK4ATTRV;
             else
             {
-                sprintf(ynot, "Line %d: Bogus attr name char: %c", lp->ln, c);
+                snprintf(ynot, XML_ERROR_SIZE, "Line %d: Bogus attr name char: %c", lp->ln, c);
                 return (-1);
             }
             break;
@@ -1152,7 +1161,7 @@ static int oneXMLchar(LilXML *lp, int c, char ynot[])
             }
             else if (!(isspace(c) || c == '='))
             {
-                sprintf(ynot, "Line %d: No value for attribute %s", lp->ln, lp->ce->at[lp->ce->nat - 1]->name.s);
+                snprintf(ynot, XML_ERROR_SIZE, "Line %d: No value for attribute %s", lp->ln, lp->ce->at[lp->ce->nat - 1]->name.s);
                 return (-1);
             }
             break;
@@ -1266,7 +1275,7 @@ static int oneXMLchar(LilXML *lp, int c, char ynot[])
             }
             else if (!isspace(c))
             {
-                sprintf(ynot, "Line %d: Bogus preend tag char %c", lp->ln, c);
+                snprintf(ynot, XML_ERROR_SIZE, "Line %d: Bogus preend tag char %c", lp->ln, c);
                 return (-1);
             }
             break;
@@ -1278,7 +1287,7 @@ static int oneXMLchar(LilXML *lp, int c, char ynot[])
             {
                 if (strcmp(lp->ce->tag.s, lp->endtag.s))
                 {
-                    sprintf(ynot, "Line %d: closing tag %s does not match %s", lp->ln, lp->endtag.s, lp->ce->tag.s);
+                    snprintf(ynot, XML_ERROR_SIZE, "Line %d: closing tag %s does not match %s", lp->ln, lp->endtag.s, lp->ce->tag.s);
                     return (-1);
                 }
                 else if (lp->ce->pe)
@@ -1291,7 +1300,7 @@ static int oneXMLchar(LilXML *lp, int c, char ynot[])
             }
             else if (!isspace(c))
             {
-                sprintf(ynot, "Line %d: Bogus end tag char %c", lp->ln, c);
+                snprintf(ynot, XML_ERROR_SIZE, "Line %d: Bogus end tag char %c", lp->ln, c);
                 return (-1);
             }
             break;
@@ -1473,7 +1482,7 @@ static void *moremem(void *old, size_t n)
 int main(int ac, char *av[])
 {
     LilXML *lp = newLilXML();
-    char ynot[1024];
+    char ynot[XML_ERROR_SIZE];
     XMLEle *root;
 
     root = readXMLFile(stdin, lp, ynot);

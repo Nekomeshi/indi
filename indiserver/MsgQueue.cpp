@@ -2,6 +2,7 @@
  * Copyright (C) 2007 Elwood C. Downey <ecdowney@clearskyinstitute.com>
                  2013 Jasem Mutlaq <mutlaqja@ikarustech.com>
                  2022 Ludovic Pollet
+                 2026 Axel Pospischil
     This library is free software; you can redistribute it and/or
     modify it under the terms of the GNU Lesser General Public
     License as published by the Free Software Foundation; either
@@ -240,6 +241,8 @@ MsgQueue::~MsgQueue()
     /* unreference messages queue for this client */
     auto msgqcp = msgq;
     msgq.clear();
+    msgqSizes.clear();
+    msgqBytes = 0;
     for(auto mp : msgqcp)
     {
         mp->release(this);
@@ -327,6 +330,8 @@ void MsgQueue::consumeHeadMsg()
 {
     auto msg = headMsg();
     msgq.pop_front();
+    msgqBytes -= msgqSizes.front();
+    msgqSizes.pop_front();
     msg->release(this);
     nsent.reset();
 
@@ -344,6 +349,8 @@ void MsgQueue::pushMsg(Msg * mp)
     auto serialized = mp->serialize(this);
 
     msgq.push_back(serialized);
+    msgqSizes.push_back(sizeof(Msg) + serialized->queueSize());
+    msgqBytes += msgqSizes.back();
     serialized->addAwaiter(this);
 
     // Register for client write
@@ -387,6 +394,8 @@ void MsgQueue::clearMsgQueue()
         mp->release(this);
     }
     msgq.clear();
+    msgqSizes.clear();
+    msgqBytes = 0;
 
     // Cancel io write events
     updateIos();
@@ -395,15 +404,8 @@ void MsgQueue::clearMsgQueue()
 
 unsigned long MsgQueue::msgQSize() const
 {
-    unsigned long l = 0;
-
-    for (auto mp : msgq)
-    {
-        l += sizeof(Msg);
-        l += mp->queueSize();
-    }
-
-    return (l);
+    // Called for every message and every client: keep it O(1), see msgqBytes.
+    return msgqBytes;
 }
 
 void MsgQueue::ioCb(ev::io &, int revents)
@@ -436,7 +438,7 @@ size_t MsgQueue::doRead(char * buf, size_t nr)
     if (!useSharedBuffer)
     {
         /* read client - works for all kinds of fds incl pipe*/
-        return read(rFd, buf, sizeof(buf));
+        return read(rFd, buf, nr);
     }
     else
     {
@@ -522,7 +524,7 @@ void MsgQueue::readFromFd()
     }
 
     /* process XML chunk */
-    char err[1024];
+    char err[XML_ERROR_SIZE];
     XMLEle **nodes = parseXMLChunk(lp, buf, nr, err);
     if (!nodes)
     {

@@ -57,6 +57,15 @@ bool WandererRotatorBase::initProperties()
     BacklashNP[BACKLASH].fill( "BACKLASH", "Degree", "%.2f", 0, 3, 0.1, 0);
     BacklashNP.fill(getDeviceName(), "BACKLASH", "Backlash", MAIN_CONTROL_TAB, IP_RW, 60, IPS_IDLE);
 
+    // ACCURACY
+    AccuracyNP[0].fill("ACCURACY", "Degree (0=off)", "%.2f", 0, 10, 0.1, 0);
+    AccuracyNP.fill(getDeviceName(), "ACCURACY", "Accuracy", MAIN_CONTROL_TAB, IP_RW, 60, IPS_IDLE);
+    AccuracyNP.load();
+
+    // DEVICE ID
+    DeviceIDNP[0].fill("DEVICE_ID", "ID", "%.0f", 1, 10, 1, 1);
+    DeviceIDNP.fill(getDeviceName(), "DEVICE_ID", "Device ID", MAIN_CONTROL_TAB, IP_RW, 60, IPS_IDLE);
+
     serialConnection->setDefaultBaudRate(Connection::Serial::B_19200);
 
 
@@ -71,11 +80,15 @@ bool WandererRotatorBase::updateProperties()
     {
         defineProperty(SetZeroSP);
         defineProperty(BacklashNP);
+        defineProperty(AccuracyNP);
+        defineProperty(DeviceIDNP);
     }
     else
     {
         deleteProperty(SetZeroSP);
         deleteProperty(BacklashNP);
+        deleteProperty(AccuracyNP);
+        deleteProperty(DeviceIDNP);
     }
     return true;
 }
@@ -121,8 +134,49 @@ bool WandererRotatorBase::ISNewNumber(const char * dev, const char * name, doubl
             return true;
         }
 
+        // accuracy
+        if (AccuracyNP.isNameMatch(name))
+        {
+            return updateProperty(AccuracyNP, values, names, n, [this, values]()
+            {
+                accuracy = values[0];
+                return true;
+            });
+        }
+
+        // device id
+        if (DeviceIDNP.isNameMatch(name))
+        {
+            return updateProperty(DeviceIDNP, values, names, n, [this, values]()
+            {
+                int id = static_cast<int>(values[0]);
+                char cmd[16];
+                snprintf(cmd, 16, "%d", 2200000 + id);
+                if (!sendCommand(cmd))
+                    return false;
+                char resp[64] = {0};
+                int nbytes_read = 0;
+                if (tty_read_section(PortFD, resp, '\n', 3, &nbytes_read) != TTY_OK ||
+                        strstr(resp, "Device ID set to") == nullptr)
+                {
+                    LOG_ERROR("Device did not confirm the new ID.");
+                    return false;
+                }
+                deviceID = id;
+                LOGF_INFO("Device ID set to %d.", id);
+                return true;
+            });
+        }
+
     }
     return Rotator::ISNewNumber(dev, name, values, names, n);
+}
+
+bool WandererRotatorBase::saveConfigItems(FILE *fp)
+{
+    INDI::Rotator::saveConfigItems(fp);
+    AccuracyNP.save(fp);
+    return true;
 }
 
 bool WandererRotatorBase::Handshake()
@@ -155,7 +209,7 @@ bool WandererRotatorBase::Handshake()
         {
             char errorMessage[MAXRBUF];
             tty_error_msg(rc, errorMessage, MAXRBUF);
-            LOGF_INFO("No data received, the device may not be WandererRotator, please check the serial port!", "Updated");
+            LOG_INFO("No data received, the device may not be WandererRotator, please check the serial port!");
             LOGF_ERROR("Device read error: %s", errorMessage);
             return false;
         }
@@ -178,8 +232,14 @@ bool WandererRotatorBase::Handshake()
     if(firmware < getMinimumCompatibleFirmwareVersion())
     {
         LOG_ERROR("The firmware is outdated, please upgrade to the latest firmware!");
-        LOGF_ERROR("The current firmware is %s.", firmware);
+        LOGF_ERROR("The current firmware is %d.", firmware);
         return false;
+    }
+    if(firmware < getLatestFirmwareVersion())
+    {
+        LOG_WARN("The firmware is outdated, please upgrade as soon as possible.");
+        LOG_WARN("Firmware Upgrade Tool for Linux/Mac is now available for download on the WandererAstro website.");
+        LOGF_WARN("The current firmware is %d.", firmware);
     }
 
     // Angle//////////////////////////////////////////////////////////////////////////////////////////
@@ -189,7 +249,7 @@ bool WandererRotatorBase::Handshake()
     M_angle[nbytes_read_M_angle - 1] = '\0';
     M_angleread = std::strtod(M_angle, NULL);
 
-    if(abs(M_angleread) > 400000)
+    if(std::fabs(M_angleread) > 400000)
     {
         rc = sendCommand("1500002");
         LOG_WARN("Virtual Mechanical Angle is too large, it is now set to zero!");
@@ -200,7 +260,7 @@ bool WandererRotatorBase::Handshake()
         M_angle[nbytes_read_M_angle - 1] = '\0';
         M_angleread = std::strtod(M_angle, NULL);
     }
-    GotoRotatorNP[0].setValue(abs(M_angleread / 1000));
+    GotoRotatorNP[0].setValue(std::fabs(M_angleread / 1000));
     //backlash/////////////////////////////////////////////////////////////////////
     char M_backlash[64] = {0};
     int nbytes_read_M_backlash = 0;
@@ -215,7 +275,7 @@ bool WandererRotatorBase::Handshake()
     char M_reverse[64] = {0};
     int nbytes_read_M_reverse = 0;
     tty_read_section(PortFD, M_reverse, 'A', 5, &nbytes_read_M_reverse);
-    M_reverse[nbytes_read_M_angle - 1] = '\0';
+    M_reverse[nbytes_read_M_reverse - 1] = '\0';
     M_reverseread = std::strtod(M_reverse, NULL);
     if(M_reverseread == 0)
     {
@@ -226,6 +286,16 @@ bool WandererRotatorBase::Handshake()
         ReverseRotator(true);
     }
 
+    char M_id[64] = {0};
+    int nbytes_read_M_id = 0;
+    if (tty_read_section(PortFD, M_id, 'A', 2, &nbytes_read_M_id) == TTY_OK && nbytes_read_M_id > 1)
+    {
+        M_id[nbytes_read_M_id - 1] = '\0';
+        deviceID = std::strtod(M_id, NULL);
+        DeviceIDNP[0].setValue(deviceID);
+    }
+    DeviceIDNP.apply();
+
     tcflush(PortFD, TCIOFLUSH);
     return true;
 }
@@ -233,10 +303,20 @@ bool WandererRotatorBase::Handshake()
 
 IPState WandererRotatorBase::MoveRotator(double angle)
 {
+    if (accuracy > 0)
+        angle = std::round(angle / accuracy) * accuracy;
+
     angle = angle - GotoRotatorNP[0].getValue();
 
+    // Gate on the actual step delta the firmware will see. Anything that
+    // rounds to zero steps is a no-op the firmware won't acknowledge, so
+    // return immediately instead of blocking in TimerHit ("not powered").
+    int steps = static_cast<int>(std::round(angle * getStepsPerDegree()));
+    if (steps == 0)
+        return IPS_OK;
+
     char cmd[16];
-    int position = (int)(angle * getStepsPerDegree() + 1000000);
+    int position = steps + getMovePositionOffset();
     positionhistory = angle;
     snprintf(cmd, 16, "%d", position);
     Move(cmd);
@@ -253,7 +333,6 @@ bool WandererRotatorBase::AbortRotator()
     {
         haltcommand = true;
         int nbytes_written = 0, rc = -1;
-        tcflush(PortFD, TCIOFLUSH);
         if ((rc = tty_write_string(PortFD, "Stop", &nbytes_written)) != TTY_OK)
         {
             char errorMessage[MAXRBUF];
@@ -277,7 +356,7 @@ IPState WandererRotatorBase::HomeRotator()
         double angle = -1 * GotoRotatorNP[0].getValue();
         positionhistory = angle;
         char cmd[16];
-        int position = (int)(angle * getStepsPerDegree() + 1000000);
+        int position = (int)(angle * getStepsPerDegree() + getMovePositionOffset());
         snprintf(cmd, 16, "%d", position);
         GotoRotatorNP.setState(IPS_BUSY);
         Move(cmd);
@@ -327,7 +406,7 @@ void WandererRotatorBase::TimerHit()
 
         if(nowtime < estime && haltcommand == false)
         {
-            GotoRotatorNP[0].setValue(GotoRotatorNP[0].getValue() + 1 * positionhistory / abs(positionhistory));
+            GotoRotatorNP[0].setValue(GotoRotatorNP[0].getValue() + std::copysign(1.0, positionhistory));
             GotoRotatorNP.apply();
             nowtime = nowtime + 240;
             SetTimer(240);
@@ -338,24 +417,42 @@ void WandererRotatorBase::TimerHit()
             int rc = -1;
             estime = 0;
             nowtime = 0;
-            char M_angle[64] = {0};
-            int nbytes_read_M_angle = 0;
-            rc = tty_read_section(PortFD, M_angle, 'A', 5, &nbytes_read_M_angle);
-            if(rc != TTY_OK)
+            char resp[128] = {0};
+            int nbytes_read = 0;
+            rc = tty_read_section(PortFD, resp, '\n', 15, &nbytes_read);
+            if (rc != TTY_OK)
+            {
+                LOG_ERROR("No response from rotator.");
+                GotoRotatorNP[0].setValue(initangle);
+                GotoRotatorNP.setState(IPS_ALERT);
+                GotoRotatorNP.apply();
+            }
+            else if (strncmp(resp, "NP", 2) == 0)
             {
                 LOG_ERROR("Rotator not powered!");
                 GotoRotatorNP[0].setValue(initangle);
+                GotoRotatorNP.setState(IPS_ALERT);
                 GotoRotatorNP.apply();
-                haltcommand = false;
-                return;
             }
-            tty_read_section(PortFD, M_angle, 'A', 5, &nbytes_read_M_angle);
-
-            M_angle[nbytes_read_M_angle - 1] = '\0';
-            M_angleread = std::strtod(M_angle, NULL);
-            GotoRotatorNP[0].setValue(abs(M_angleread / 1000));
-            GotoRotatorNP.setState(IPS_OK);
-            GotoRotatorNP.apply();
+            else if (strncmp(resp, "LIMIT", 5) == 0)
+            {
+                LOG_ERROR("Requested position has reached the limit.");
+                GotoRotatorNP[0].setValue(initangle);
+                GotoRotatorNP.setState(IPS_ALERT);
+                GotoRotatorNP.apply();
+            }
+            else
+            {
+                char *lastA = strrchr(resp, 'A');
+                if (lastA)
+                    *lastA = '\0';
+                char *angleStr = strrchr(resp, 'A');
+                angleStr = angleStr ? angleStr + 1 : resp;
+                M_angleread = std::strtod(angleStr, NULL);
+                GotoRotatorNP[0].setValue(std::fabs(M_angleread / 1000));
+                GotoRotatorNP.setState(IPS_OK);
+                GotoRotatorNP.apply();
+            }
             haltcommand = false;
         }
     }
@@ -380,7 +477,7 @@ bool WandererRotatorBase::Move(const char *cmd)
     }
     SetTimer(2000);
     nowtime = 0;
-    estime = abs((std::atoi(cmd) - 1000000) / getStepsPerDegree() * 240);
+    estime = abs((std::atoi(cmd) - getMovePositionOffset()) / getStepsPerDegree() * 240);
     return true;
 }
 

@@ -26,6 +26,14 @@ add_executable(indi_wanderer_eclipse ${indi_wanderer_eclipse_SRC})
 target_link_libraries(indi_wanderer_eclipse indidriver)
 install(TARGETS indi_wanderer_eclipse RUNTIME DESTINATION bin)
 
+# ########## Wanderer ETA M54###############
+SET(indi_wanderer_eta_SRC
+    wanderer_eta.cpp)
+
+add_executable(indi_wanderer_eta ${indi_wanderer_eta_SRC})
+target_link_libraries(indi_wanderer_eta indidriver)
+install(TARGETS indi_wanderer_eta RUNTIME DESTINATION bin)
+
 # ########## Astrolink-4###############
 SET(indi_astrolink4_SRC
     indi_astrolink4.cpp)
@@ -158,6 +166,14 @@ SET(avalon_upas_SRC
 add_executable(indi_avalon_upas ${avalon_upas_SRC})
 target_link_libraries(indi_avalon_upas indidriver)
 install(TARGETS indi_avalon_upas RUNTIME DESTINATION bin)
+
+# ########## OAPA (Open Automatic Polar Alignment) ###############
+SET(oapa_SRC
+    oapa.cpp)
+
+add_executable(indi_oapa ${oapa_SRC})
+target_link_libraries(indi_oapa indidriver)
+install(TARGETS indi_oapa RUNTIME DESTINATION bin)
 
 # ########## MLAstro RPA (Robotic Polar Alignment) ###############
 SET(mlastro_rpa_SRC
@@ -347,6 +363,23 @@ add_executable(indi_pegasus_flatmaster ${pegasus_flatmaster_SRC})
 target_link_libraries(indi_pegasus_flatmaster indidriver)
 install(TARGETS indi_pegasus_flatmaster RUNTIME DESTINATION bin)
 
+# ########## Pegasus Flatmaster Neo ###############
+SET(pegasus_flatmaster_neo_SRC
+    pegasus_flatmaster_neo.cpp
+    pegasus_wifi.cpp)
+
+add_executable(indi_pegasus_flatmaster_neo ${pegasus_flatmaster_neo_SRC})
+target_link_libraries(indi_pegasus_flatmaster_neo indidriver)
+install(TARGETS indi_pegasus_flatmaster_neo RUNTIME DESTINATION bin)
+
+# ########## Pegasus Flatmaster WiFi ###############
+SET(pegasus_flatmaster_wifi_SRC
+    pegasus_flatmaster_wifi.cpp)
+
+add_executable(indi_pegasus_flatmaster_wifi ${pegasus_flatmaster_wifi_SRC})
+target_link_libraries(indi_pegasus_flatmaster_wifi indidriver)
+install(TARGETS indi_pegasus_flatmaster_wifi RUNTIME DESTINATION bin)
+
 # ########## StarTech 7-Port Managed USB Hub ###############
 SET(startech_hub_SRC
     startech_hub.cpp)
@@ -362,6 +395,14 @@ SET(wake_on_lan_SRC
 add_executable(indi_wake_on_lan ${wake_on_lan_SRC})
 target_link_libraries(indi_wake_on_lan indidriver)
 install(TARGETS indi_wake_on_lan RUNTIME DESTINATION bin)
+
+# ########## Sunobserver eADC ###############
+SET(indi_sunobserver_eadc_SRC
+    sunobserver_eadc.cpp)
+
+add_executable(indi_sunobserver_eadc ${indi_sunobserver_eadc_SRC})
+target_link_libraries(indi_sunobserver_eadc indidriver)
+install(TARGETS indi_sunobserver_eadc RUNTIME DESTINATION bin)
 
 
 ########### TeleSkymapBT2 Middleware ##############

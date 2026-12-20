@@ -1,13 +1,12 @@
 %global forgeurl https://github.com/indilib/indi.git
-%define __cmake_in_source_build %{_vpath_builddir}
 
 Name: indi
-Version: 2.2.0.git
-Release: %(date -u +%%Y%%m%%d%%H%%M%%S)%{?dist}
+Version: 2.2.5.git
+Release: %(T=%{_topdir}; mkdir -p $T 2>/dev/null; [ -f $T/.release-stamp-%{name} ] || date -u +%%Y%%m%%d%%H%%M%%S > $T/.release-stamp-%{name} 2>/dev/null; cat $T/.release-stamp-%{name} 2>/dev/null || date -u +%%Y%%m%%d%%H%%M%%S)%{?dist}
 Summary: Instrument Neutral Distributed Interface
 
 License: LGPLv2+ and GPLv2+
-# See COPYRIGHT file for a description of the licenses and files covered
+# See COPYRIGHT file for a descriptions of the licenses and files covered
 
 Provides: libindi = %{version}-%{release}
 
@@ -15,7 +14,8 @@ URL: http://www.indilib.org
 Source0: https://github.com/indilib/%{name}/archive/master.tar.gz
 
 BuildRequires: cmake
-BuildRequires: libfli-devel
+BuildRequires: gcc
+BuildRequires: gcc-c++
 BuildRequires: libnova-devel
 BuildRequires: qt5-qtbase-devel
 BuildRequires: systemd
@@ -30,6 +30,7 @@ BuildRequires: pkgconfig(fftw3)
 BuildRequires: pkgconfig(cfitsio)
 BuildRequires: pkgconfig(libcurl)
 BuildRequires: pkgconfig(gsl)
+BuildRequires: pkgconfig(erfa)
 BuildRequires: pkgconfig(libjpeg)
 BuildRequires: pkgconfig(libusb-1.0)
 BuildRequires: pkgconfig(zlib)
@@ -81,11 +82,14 @@ chmod -x drivers/telescope/pmc8driver.cpp
 # Disable LTO
 %define _lto_cflags %{nil}
 
-%cmake .
-make VERBOSE=1 %{?_smp_mflags}
+# TODO: fix pre-existing GCC -Wstringop-truncation warnings in
+# libs/indibase/webcam/v4l2_base.cpp (strncpy bound == destination size),
+# then remove -DFIX_WARNINGS=OFF to build with -Werror like CI does.
+%cmake -DFIX_WARNINGS=OFF
+%cmake_build
 
 %install
-make install DESTDIR=%{buildroot}
+%cmake_install
 
 %ldconfig_scriptlets libs
 

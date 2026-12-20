@@ -40,7 +40,7 @@ std::unique_ptr<SeestarCCD> seestar_ccd(new SeestarCCD());
 ////////////////////////////////////////////////////////////////////////////////////////////
 SeestarCCD::SeestarCCD()
 {
-    setVersion(1, 0);
+    setVersion(1, 1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////
@@ -58,15 +58,15 @@ bool SeestarCCD::initProperties()
 {
     // Call parent class first
     AlpacaCCD::initProperties();
-    
+
     // Set Seestar-specific default connection parameters
-    setDefaultServerAddress("seestar.local", "32323");
-    
+    setDefaultServerAddress("SeeStar.local", "32323");
+
     // Remove cooler capability (Seestar doesn't have active cooling)
     uint32_t cap = GetCCDCapability();
     cap &= ~CCD_HAS_COOLER;
     SetCCDCapability(cap);
-    
+
     return true;
 }
 
@@ -78,13 +78,13 @@ bool SeestarCCD::Connect()
     // Call base class Connect
     if (!AlpacaCCD::Connect())
         return false;
-    
+
     // Force remove cooler capability after base class may have added it
     // (Seestar reports cansetccdtemperature=true but we don't want to expose cooler controls)
     uint32_t cap = GetCCDCapability();
     cap &= ~CCD_HAS_COOLER;
     SetCCDCapability(cap);
-    
+
     return true;
 }
 
@@ -95,7 +95,7 @@ bool SeestarCCD::updateProperties()
 {
     // Call base class first
     AlpacaCCD::updateProperties();
-    
+
     // Remove cooler properties if they were added by base class
     if (isConnected())
     {
@@ -103,7 +103,7 @@ bool SeestarCCD::updateProperties()
         deleteProperty("CCD_TEMPERATURE");
         deleteProperty("CCD_COOLER_POWER");
     }
-    
+
     return true;
 }
 
@@ -125,7 +125,7 @@ std::string SeestarCCD::buildAlpacaFormData(const nlohmann::json& request)
     // Seestar requires method parameters FIRST, then ClientID/ClientTransactionID
     // This is opposite of standard Alpaca ordering
     std::string form_data;
-    
+
     // Add method-specific parameters first
     for (auto& [key, value] : request.items())
     {
@@ -177,18 +177,17 @@ bool SeestarCCD::parseImageBytesMetadata(ImageBytesMetadata* metadata, size_t bo
 
     // Log the raw metadata before corrections
     LOGF_INFO("Seestar raw metadata: Rank=%d, Dim1=%d, Dim2=%d, Dim3=%d, TransType=%d, DataStart=%d",
-               metadata->Rank, metadata->Dimension1, metadata->Dimension2, metadata->Dimension3,
-               metadata->TransmissionElementType, metadata->DataStart);
+              metadata->Rank, metadata->Dimension1, metadata->Dimension2, metadata->Dimension3,
+              metadata->TransmissionElementType, metadata->DataStart);
 
-    // Apply Seestar-specific workarounds
-    // Bug #1: Dimension1 and Dimension2 are swapped
-    // - Rank field is correct (2 for monochrome)
-    // - Dimension1 contains Height (1080) instead of Width
-    // - Dimension2 contains Width (1920) instead of Height
-    // - Dimension3 is correct (0 for 2D images)
-    int32_t actual_rank = metadata->Rank;           // Rank is correct
-    int32_t actual_width = metadata->Dimension2;    // Width is in Dimension2
-    int32_t actual_height = metadata->Dimension1;   // Height is in Dimension1
+    // Dimensions follow the Alpaca specification: Dimension1 is X (width, 1080 = CameraXSize) and
+    // Dimension2 is Y (height, 1920 = CameraYSize), with Y varying fastest in the data. A real S50
+    // (camera driver "Camera V3" 1.3.1-1) sends each 1920-pixel sensor line as one block of Y values.
+    // They were swapped here while the base class copied the data without transposing it; since the
+    // base class transposes ImageBytes data as the specification requires, a swap cuts the lines apart.
+    int32_t actual_rank = metadata->Rank;
+    int32_t actual_width = metadata->Dimension1;
+    int32_t actual_height = metadata->Dimension2;
 
     // Validate the corrected values
     if (actual_rank < 2 || actual_rank > 3)

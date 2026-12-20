@@ -29,6 +29,7 @@
 #include "lx200_OnStep.h"
 
 
+#include <cmath>
 #include <mutex>
 
 #define LIBRARY_TAB  "Library"
@@ -51,7 +52,7 @@ LX200_OnStep::LX200_OnStep() : LX200Generic(), WI(this), RotatorInterface(this)
     currentCatalog    = LX200_STAR_C;
     currentSubCatalog = 0;
 
-    setVersion(1, 26);   // don't forget to update libindi/drivers.xml
+    setVersion(1, 33);   // don't forget to update libindi/drivers.xml
 
     setLX200Capability(LX200_HAS_TRACKING_FREQ | LX200_HAS_SITES | LX200_HAS_ALIGNMENT_TYPE | LX200_HAS_PULSE_GUIDING |
                        LX200_HAS_PRECISE_TRACKING_FREQ);
@@ -1990,6 +1991,44 @@ void LX200_OnStep::getBasicData()
             OnStepMountVersion = OSV_UNKNOWN;
         }
 
+        // Query the current mount type with the LX200 alignment status :GW#, whose first character is
+        // A = AltAz, P = Polar (Fork), G = German (GEM). Do not use :GXEM#: it returns the mount mode
+        // OnStepX will use after the next reboot (as set by :SXEM#), not the one it is running now.
+        // If :GW# gives no usable answer, the mount type is taken from the :GU# status string during
+        // the first ReadScopeStatus(), which also keeps it in sync afterwards.
+        bool mountTypeDetected = false;
+        char mountTypeResponse[RB_MAX_LEN] = {0};
+        int gw_error = getCommandSingleCharErrorOrLongResponse(PortFD, mountTypeResponse, ":GW#");
+        if (gw_error > 0)
+        {
+            mountTypeDetected = true;
+            switch (mountTypeResponse[0])
+            {
+                case 'A':
+                    OSMountType = MOUNTTYPE_ALTAZ;
+                    setMountType(MOUNT_ALTAZ);
+                    LOG_INFO("Mount type detected: AltAz");
+                    break;
+                case 'P':
+                    OSMountType = MOUNTTYPE_FORK;
+                    setMountType(MOUNT_EQ_FORK);
+                    LOG_INFO("Mount type detected: Fork (Equatorial)");
+                    break;
+                case 'G':
+                    OSMountType = MOUNTTYPE_GEM;
+                    setMountType(MOUNT_EQ_GEM);
+                    LOG_INFO("Mount type detected: GEM");
+                    break;
+                default:
+                    mountTypeDetected = false;
+                    break;
+            }
+        }
+
+        if (!mountTypeDetected)
+            LOGF_WARN("Could not determine mount type via :GW# (error %d, reply '%s'), "
+                      "it will be determined from :GU# status", gw_error, mountTypeResponse);
+
         if (InitPark())
         {
             // If loading parking data is successful, we just set the default parking values.
@@ -2086,10 +2125,42 @@ bool LX200_OnStep::Park()
         }
     }
     ParkSP.setState(IPS_BUSY);
+    // Report the park as running until OnStep reports it parked (see ReadScopeStatus()). Without this the base class
+    // marks the park done as soon as the command is sent, and clients disconnect while the mount still moves.
+    TrackState = SCOPE_PARKING;
+    m_ParkStartTime = std::chrono::steady_clock::now();
+    LOG_INFO("Parking telescope in progress...");
     return true;
 }
 
 // Periodically Polls OnStep Parameter from controller
+// The reason for the :GU# error codes that make OnStep stop the mount (limits, faults), nullptr for the others
+static const char *gotoStopReason(Errors error)
+{
+    switch (error)
+    {
+        case ERR_MOTOR_FAULT:
+            return "Motor/Driver Fault";
+        case ERR_ALT_MIN:
+            return "Below Horizon Limit";
+        case ERR_LIMIT_SENSE:
+            return "Limit Sense";
+        case ERR_DEC:
+            return "Dec Limit Exceeded";
+        case ERR_AZM:
+            return "Azm Limit Exceeded";
+        case ERR_UNDER_POLE:
+            return "Under Pole Limit Exceeded";
+        case ERR_MERIDIAN:
+            // OnStepX reports both sides with this code
+            return "Meridian Limit Exceeded";
+        case ERR_ALT_MAX:
+            return "Above Overhead Limit";
+        default:
+            return nullptr;
+    }
+}
+
 bool LX200_OnStep::ReadScopeStatus()
 {
     char OSbacklashDEC[RB_MAX_LEN] = {0};
@@ -2145,7 +2216,7 @@ bool LX200_OnStep::ReadScopeStatus()
                 LOG_WARN("This update aborted, will try again...");
                 return true; //COMMUNICATION ERROR, BUT DON'T PUT TELESCOPE IN ERROR STATE
             }
-            strncpy(OldOSStat, OSStat, sizeof(OldOSStat));
+            snprintf(OldOSStat, sizeof(OldOSStat), "%s", OSStat);
 
             OnstepStatTP[0].setText(OSStat);
 
@@ -2176,6 +2247,20 @@ bool LX200_OnStep::ReadScopeStatus()
 
 
 
+
+            // ============= Error Code
+            //From OnStep: ERR_NONE, ERR_MOTOR_FAULT, ERR_ALT_MIN, ERR_LIMIT_SENSE, ERR_DEC, ERR_AZM, ERR_UNDER_POLE, ERR_MERIDIAN, ERR_SYNC, ERR_PARK, ERR_GOTO_SYNC, ERR_UNSPECIFIED, ERR_ALT_MAX, ERR_GOTO_ERR_NONE, ERR_GOTO_ERR_BELOW_HORIZON, ERR_GOTO_ERR_ABOVE_OVERHEAD, ERR_GOTO_ERR_STANDBY, ERR_GOTO_ERR_PARK, ERR_GOTO_ERR_GOTO, ERR_GOTO_ERR_OUTSIDE_LIMITS, ERR_GOTO_ERR_HARDWARE_FAULT, ERR_GOTO_ERR_IN_MOTION, ERR_GOTO_ERR_UNSPECIFIED
+
+            //For redoing this, quick python, if needed (will only give the error name):
+            //all_errors=' (Insert)
+            //split_errors=all_errors.split(', ')
+            //for specific in split_errors:
+            //     print('case ' +specific+':')
+            //     print('\tIUSaveText(&OnstepStat[7],"'+specific+'");')
+            //     print('\tbreak;')
+
+            // Read before EqNP is updated below: a goto that ends with a limit error is reported as failed
+            Lasterror = (Errors)(OSStat[strlen(OSStat) - 1] - '0');
 
             // ============= Telescope Status
 
@@ -2219,6 +2304,31 @@ bool LX200_OnStep::ReadScopeStatus()
                 {
                     OnstepStatTP[1].setText("Slewing");
                     TrackState = SCOPE_SLEWING;
+                }
+                // A park we started is still running until OnStep reports 'P'. The first polls after :hP# may not
+                // show 'I' yet, so don't let them end the park. A failed park ends it with an error.
+                if (ParkSP.getState() == IPS_BUSY && ParkSP[PARK].getState() == ISS_ON)
+                {
+                    const auto parkSeconds = std::chrono::duration_cast<std::chrono::seconds>(
+                                                 std::chrono::steady_clock::now() - m_ParkStartTime).count();
+                    if (strstr(OSStat, "F"))
+                    {
+                        LOG_ERROR("OnStep reports that parking failed.");
+                        ParkSP.setState(IPS_ALERT);
+                        ParkSP.apply();
+                    }
+                    else if (parkSeconds >= m_ParkTimeoutSeconds)
+                    {
+                        // Don't report a park forever as running if the controller never reports it parked
+                        LOGF_ERROR("OnStep did not report the mount parked within %d seconds, park failed.",
+                                   m_ParkTimeoutSeconds);
+                        ParkSP.setState(IPS_ALERT);
+                        ParkSP.apply();
+                    }
+                    else
+                    {
+                        TrackState = SCOPE_PARKING;
+                    }
                 }
                 PrintTrackState();
                 if (isParked())   //IMPORTANT: SET AFTER setting TrackState!
@@ -2299,7 +2409,19 @@ bool LX200_OnStep::ReadScopeStatus()
             {
                 case SCOPE_PARKED:
                 case SCOPE_IDLE:
-                    if (EqNP.getState() != IPS_IDLE)
+                {
+                    // OnStep stops a goto at a limit (or doesn't start it while a limit error is set) and leaves
+                    // the mount idle, with the reason only in the error code. Report that goto as failed: clients
+                    // would otherwise take the idle mount for a goto that ended without tracking and wait.
+                    const char *stopReason = (TrackState == SCOPE_IDLE && EqNP.getState() == IPS_BUSY) ?
+                                             gotoStopReason(Lasterror) : nullptr;
+                    if (stopReason != nullptr)
+                    {
+                        LOGF_ERROR("OnStep stopped the slew: %s.", stopReason);
+                        EqNP.setState(IPS_ALERT);
+                        update_needed = true;
+                    }
+                    else if (EqNP.getState() != IPS_IDLE)
                     {
                         EqNP.setState(IPS_IDLE);
                         update_needed = true;
@@ -2307,7 +2429,8 @@ bool LX200_OnStep::ReadScopeStatus()
                         LOG_DEBUG("EqNP set to IPS_IDLE");
 #endif
                     }
-                    break;
+                }
+                break;
 
                 case SCOPE_SLEWING:
                 case SCOPE_PARKING:
@@ -2543,6 +2666,23 @@ bool LX200_OnStep::ReadScopeStatus()
                 OSMountType = MOUNTTYPE_ALTAZ;
             }
 
+            // Keep TELESCOPE_MOUNT_TYPE in sync with the :GU# status, which is the authoritative source.
+            // setMountType() is a no-op if the type has not changed.
+            switch (OSMountType)
+            {
+                case MOUNTTYPE_ALTAZ:
+                case MOUNTTYPE_FORK_ALT:
+                    setMountType(MOUNT_ALTAZ);
+                    break;
+                case MOUNTTYPE_FORK:
+                    setMountType(MOUNT_EQ_FORK);
+                    break;
+                case MOUNTTYPE_GEM:
+                default:
+                    setMountType(MOUNT_EQ_GEM);
+                    break;
+            }
+
 
             //Pier side:
             // o - nOne
@@ -2578,22 +2718,12 @@ bool LX200_OnStep::ReadScopeStatus()
                 }
             }
 
-            // ============= Error Code
-            //From OnStep: ERR_NONE, ERR_MOTOR_FAULT, ERR_ALT_MIN, ERR_LIMIT_SENSE, ERR_DEC, ERR_AZM, ERR_UNDER_POLE, ERR_MERIDIAN, ERR_SYNC, ERR_PARK, ERR_GOTO_SYNC, ERR_UNSPECIFIED, ERR_ALT_MAX, ERR_GOTO_ERR_NONE, ERR_GOTO_ERR_BELOW_HORIZON, ERR_GOTO_ERR_ABOVE_OVERHEAD, ERR_GOTO_ERR_STANDBY, ERR_GOTO_ERR_PARK, ERR_GOTO_ERR_GOTO, ERR_GOTO_ERR_OUTSIDE_LIMITS, ERR_GOTO_ERR_HARDWARE_FAULT, ERR_GOTO_ERR_IN_MOTION, ERR_GOTO_ERR_UNSPECIFIED
-
-            //For redoing this, quick python, if needed (will only give the error name):
-            //all_errors=' (Insert)
-            //split_errors=all_errors.split(', ')
-            //for specific in split_errors:
-            //     print('case ' +specific+':')
-            //     print('\tIUSaveText(&OnstepStat[7],"'+specific+'");')
-            //     print('\tbreak;')
-
-            Lasterror = (Errors)(OSStat[strlen(OSStat) - 1] - '0');
+            // ============= Error Code: read with the telescope status above
 
             // Refresh current Slew Rate
+            // OnStepX reports the custom rate of :RA#/:RE# as 10 (':'), which is not one of the slew rates
             int idx = OSStat[strlen(OSStat) - 2] - '0';
-            if (SlewRateSP.findOnSwitchIndex() != idx)
+            if (idx >= 0 && idx < static_cast<int>(SlewRateSP.count()) && SlewRateSP.findOnSwitchIndex() != idx)
             {
                 SlewRateSP.reset();
                 SlewRateSP[idx].setState(ISS_ON);
@@ -2605,8 +2735,21 @@ bool LX200_OnStep::ReadScopeStatus()
         }
         else
         {
+            // No (complete) :GU# answer, e.g. right after :MS# while the controller starts the slew. Skip this update
+            // and try again, don't put the mount in an error state (clients would abort and resend the goto, which
+            // OnStep refuses with "Goto in progress"). Several missed answers in a row mean a lost connection: fail
+            // the poll as before, so that it is reported.
+            flushIO(PortFD);
+            if (++m_MissedStatusReplies < MAX_MISSED_STATUS_REPLIES)
+            {
+                LOG_DEBUG(":GU# got no answer, this update aborted, will try again...");
+                return true;
+            }
+            if (m_MissedStatusReplies == MAX_MISSED_STATUS_REPLIES)
+                LOGF_WARN(":GU# got no answer %d times in a row, check the connection.", m_MissedStatusReplies);
             return false;
         }
+        m_MissedStatusReplies = 0;
 
 #ifdef OnStep_Alpha // For the moment, for :Gu
     }
@@ -2891,7 +3034,7 @@ bool LX200_OnStep::ReadScopeStatus()
             {
                 if (strcmp(OSPier, OldOSPier) != 0) // any change ?
                 {
-                    strncpy(OldOSPier, OSPier, sizeof(OldOSPier));
+                    snprintf(OldOSPier, sizeof(OldOSPier), "%s", OSPier);
                     switch(OSPier[0])
                     {
                         case 'E':
@@ -3359,6 +3502,15 @@ bool LX200_OnStep::SetTrackEnabled(bool enabled) //track On/Off events handled b
             LOGF_ERROR("===CMD==> Track On %s", response);
             return false;
         }
+
+        // The base class does not send a track mode selected while tracking was off. Apply Custom now; for the other
+        // modes only clear the rate offsets Custom may have left, so a rate set outside INDI (King, :ST#) is kept.
+        if (OnStepMountVersion == OSV_OnStepX)
+        {
+            if (TrackModeSP.findOnSwitchIndex() == TRACK_CUSTOM)
+                return SetTrackMode(TRACK_CUSTOM);
+            return setTrackRateOffsets(0, 0);
+        }
     }
     else
     {
@@ -3697,7 +3849,7 @@ int LX200_OnStep::setSiteLongitude(int fd, double Long)
     double s;
     char read_buffer[32];
 
-    getSexComponentsIID(Long, &d, &m, &s);
+    getSexComponentsIIDRounded(Long, &d, &m, &s, 2);
     if (OSHighPrecision)
     {
         snprintf(read_buffer, sizeof(read_buffer), ":Sg%.03d:%02d:%.02f#", d, m, s);
@@ -3722,11 +3874,13 @@ int LX200_OnStep::setSiteLatitude(int fd, double Long)
     double s;
     char read_buffer[32];
 
-    getSexComponentsIID(Long, &d, &m, &s);
+    getSexComponentsIIDRounded(Long, &d, &m, &s, 2);
+    // Take the sign from the latitude, d is 0 for latitudes between -1 and 0 degrees
+    const char sign = Long < 0 ? '-' : '+';
 
     if(OSHighPrecision)
     {
-        snprintf(read_buffer, sizeof(read_buffer), ":St%+.02d:%02d:%.02f#", d, m, s);
+        snprintf(read_buffer, sizeof(read_buffer), ":St%c%02d:%02d:%.02f#", sign, std::abs(d), m, s);
         int result1 = setStandardProcedure(fd, read_buffer);
         if (result1 == 0)
         {
@@ -3734,11 +3888,11 @@ int LX200_OnStep::setSiteLatitude(int fd, double Long)
         }
         else
         {
-            snprintf(read_buffer, sizeof(read_buffer), ":St%+03d:%02d#", d, m);
+            snprintf(read_buffer, sizeof(read_buffer), ":St%c%02d:%02d#", sign, std::abs(d), m);
             return (setStandardProcedure(fd, read_buffer));
         }
     }
-    snprintf(read_buffer, sizeof(read_buffer), ":St%+03d:%02d#", d, m);
+    snprintf(read_buffer, sizeof(read_buffer), ":St%c%02d:%02d#", sign, std::abs(d), m);
     return (setStandardProcedure(fd, read_buffer));
 }
 
@@ -4868,22 +5022,73 @@ bool LX200_OnStep::OSGetOutputState(int output)
     return false;
 }
 
+bool LX200_OnStep::SetTrackMode(uint8_t mode)
+{
+    if (isSimulation())
+        return true;
+
+    if (OnStepMountVersion != OSV_OnStepX)
+    {
+        if (mode == TRACK_CUSTOM)
+        {
+            LOG_ERROR("Custom tracking rates need OnStepX.");
+            return false;
+        }
+        return LX200Generic::SetTrackMode(mode);
+    }
+
+    // Custom tracking is sidereal tracking plus the RA and Dec rate offsets
+    if (mode == TRACK_CUSTOM)
+        return LX200Generic::SetTrackMode(TRACK_SIDEREAL) &&
+               SetTrackRate(TrackRateNP[AXIS_RA].getValue(), TrackRateNP[AXIS_DE].getValue());
+
+    return setTrackRateOffsets(0, 0) && LX200Generic::SetTrackMode(mode);
+}
+
 bool LX200_OnStep::SetTrackRate(double raRate, double deRate)
 {
-    char read_buffer[RB_MAX_LEN];
-    snprintf(read_buffer, sizeof(read_buffer), ":RA%04f#", raRate);
-    LOGF_INFO("Setting: Custom RA Rate to %04f", raRate);
-    if (!sendOnStepCommand(read_buffer))
+    if (isSimulation())
+        return true;
+
+    if (OnStepMountVersion != OSV_OnStepX)
     {
+        LOG_ERROR("Custom tracking rates need OnStepX.");
         return false;
     }
-    snprintf(read_buffer, sizeof(read_buffer), ":RE%04f#", deRate);
-    LOGF_INFO("Setting: Custom DE Rate to %04f", deRate);
-    if (!sendOnStepCommand(read_buffer))
+
+    // INDI rates are in arcsec per SI second, with TRACKRATE_SIDEREAL on RA tracking the stars. OnStepX offsets are
+    // in arcsec per sidereal second (15 is the sidereal rate); a positive RA offset makes RA increase.
+    const double toSiderealSecond = 15.0 / TRACKRATE_SIDEREAL;
+    return setTrackRateOffsets((TRACKRATE_SIDEREAL - raRate) * toSiderealSecond, deRate * toSiderealSecond);
+}
+
+bool LX200_OnStep::setTrackRateOffsets(double raOffset, double decOffset)
+{
+    // OnStepX limits the offsets to +/-1800 arcsec per sidereal second
+    if (std::fabs(raOffset) > 1800 || std::fabs(decOffset) > 1800)
     {
+        LOG_ERROR("Custom tracking rates must be within 1800 arcsec/s of sidereal tracking.");
         return false;
     }
-    LOG_INFO("Custom RA and DE Rates successfully set");
+
+    char cmd[CMD_MAX_LEN] = {0};
+    char response[RB_MAX_LEN] = {0};
+
+    snprintf(cmd, sizeof(cmd), ":SXTR,%.6f#", raOffset);
+    if (getCommandSingleCharResponse(PortFD, response, cmd) < 0 || response[0] != '1')
+    {
+        LOGF_ERROR("Failed to set the RA tracking rate offset (%s).", response);
+        return false;
+    }
+
+    snprintf(cmd, sizeof(cmd), ":SXTD,%.6f#", decOffset);
+    if (getCommandSingleCharResponse(PortFD, response, cmd) < 0 || response[0] != '1')
+    {
+        LOGF_ERROR("Failed to set the Dec tracking rate offset (%s).", response);
+        return false;
+    }
+
+    LOGF_DEBUG("Tracking rate offsets RA %.6f, Dec %.6f arcsec per sidereal second.", raOffset, decOffset);
     return true;
 }
 
@@ -4990,6 +5195,9 @@ bool LX200_OnStep::Sync(double ra, double dec)
 
     currentRA  = ra;
     currentDEC = dec;
+
+    EqNP.setState(IPS_OK);
+    NewRaDec(currentRA, currentDEC);
 
     LOG_INFO("OnStep: Synchronization successful.");
     return true;
@@ -5324,7 +5532,14 @@ bool LX200_OnStep::Goto(double ra, double dec)
 
     //OnStep: DON'T set TrackState, this may resolve issues with the autoalign, this is updated by the status updates.
     //     TrackState = SCOPE_SLEWING;
-    //EqNP.s     = IPS_BUSY;
+
+    // Do report the goto as busy, though. Clients mark EQUATORIAL_EOD_COORD busy when they send it, and
+    // ReadScopeStatus() only publishes EqNP when its state or the position changes. A goto that OnStep
+    // finishes before the next status poll without changing the reported position (e.g. a goto to where
+    // the mount already is) would otherwise never be answered, and the client would wait forever. With
+    // EqNP busy here, the next poll finds the state changed and publishes the real one.
+    EqNP.setState(IPS_BUSY);
+    EqNP.apply();
 
     LOGF_INFO("Slewing to RA: %s - DEC: %s", RAStr, DecStr);
 

@@ -106,8 +106,7 @@ bool SynscanLegacyDriver::initProperties()
     //    IUFillSwitch(&UseWiFiS[WIFI_DISABLED], "Disabled", "Disabled", ISS_ON);
     //    IUFillSwitchVector(&UseWiFiSP, UseWiFiS, 2, getDeviceName(), "WIFI_SELECT", "Use WiFi?", CONNECTION_TAB, IP_RW, ISR_1OFMANY, 0, IPS_IDLE);
 
-    MountTypeSP.reset();
-    MountTypeSP[MOUNT_ALTAZ].setState(ISS_ON);
+    setMountType(MOUNT_ALTAZ);
 
     addAuxControls();
 
@@ -307,7 +306,7 @@ bool SynscanLegacyDriver::AnalyzeMount()
             {
                 // This workaround is needed because the firmware 3.39 sends these bytes swapped.
                 if (res[1] == '#')
-                    MountCode = static_cast<int>(*reinterpret_cast<unsigned char*>(&res[0]));
+                    MountCode = static_cast<int>(*reinterpret_cast<unsigned char * >(&res[0]));
                 else
                     MountCode = static_cast<int>(*reinterpret_cast<unsigned char*>(&res[1]));
             }
@@ -570,7 +569,7 @@ bool SynscanLegacyDriver::ReadScopeStatus()
             {
                 StopCount = 0;
             }
-            strncpy(LastParkRead, res, 20);
+            snprintf(LastParkRead, 20, "%.20s", res);
         }
     }
 

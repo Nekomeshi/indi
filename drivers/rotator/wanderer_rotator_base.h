@@ -38,12 +38,15 @@ public:
     bool updateProperties() override;
     bool ISNewSwitch(const char *dev, const char *name, ISState *states, char *names[], int n) override;
     bool ISNewNumber(const char *dev, const char *name, double values[], char *names[], int n) override;
+    bool saveConfigItems(FILE *fp) override;
 
 protected:
     virtual const char * getDefaultName() override = 0;
     virtual const char * getRotatorHandshakeName() = 0;
     virtual int getMinimumCompatibleFirmwareVersion() = 0;
     virtual int getStepsPerDegree() = 0;
+    virtual int getMovePositionOffset() { return 1000000; }
+    virtual int getLatestFirmwareVersion() { return getMinimumCompatibleFirmwareVersion(); }
 
     IPState MoveRotator(double angle) override;
     IPState HomeRotator() override;
@@ -57,15 +60,19 @@ protected:
 
     INDI::PropertySwitch SetZeroSP{1};
     INDI::PropertyNumber BacklashNP{1};
+    INDI::PropertyNumber AccuracyNP{1};
+    INDI::PropertyNumber DeviceIDNP{1};
 
     int firmware = 0;
     double M_angleread = 0;
     double M_backlashread = 0;
     double M_reverseread = 0;
+    double deviceID = 1;
     double initangle = 0;
     bool haltcommand = false;
     bool ReverseState = false;
     double backlash = 0.5;
+    double accuracy = 0.0;
     double positionhistory = 0;
     int estime = 0;
     int nowtime = 0;

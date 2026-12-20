@@ -24,6 +24,8 @@
 #pragma once
 
 #include "lx200generic.h"
+
+#include <chrono>
 //#define DEBUG_NYX
 
 
@@ -43,15 +45,19 @@ class LX200NYX101 : public LX200Generic
 
     protected:
         virtual bool ReadScopeStatus() override;
+        virtual bool Goto(double ra, double dec) override;
         virtual const char *getDefaultName() override;
         virtual bool Park() override;
         virtual bool UnPark() override;
+        virtual bool SetCurrentPark() override;
+        virtual bool SetDefaultPark() override;
         virtual bool updateLocation(double latitude, double longitude, double elevation) override;
         virtual bool setUTCOffset(double offset) override;
         virtual bool setLocalDate(uint8_t days, uint8_t months, uint16_t years) override;
         virtual bool SetTrackEnabled(bool enabled) override;
         virtual bool SetTrackMode(uint8_t mode) override;
         virtual bool SetSlewRate(int index) override;
+        virtual bool SetMountType(TelescopeMountType type) override;
 
         // Homing
         virtual IPState ExecuteHomeAction(TelescopeHomeAction action) override;
@@ -61,6 +67,21 @@ class LX200NYX101 : public LX200Generic
         static constexpr const uint8_t DRIVER_LEN {64};
         static const char DRIVER_STOP_CHAR { 0x23 };
         static constexpr const uint8_t DRIVER_TIMEOUT {3};
+        // Guide rates selected by :R0# to :R2#.
+        static constexpr double GUIDE_RATES[] {0.25, 0.50, 1.00};
+        // How long the mount may keep reporting parked after an unpark request.
+        static constexpr std::chrono::seconds UNPARK_TIMEOUT {10};
+
+        bool m_UnparkPending {false};
+        std::chrono::steady_clock::time_point m_UnparkRequested;
+        // How long the mount may take to report parking ('I') or slewing after :hP#.
+        static constexpr std::chrono::seconds PARK_START_TIMEOUT {10};
+        std::chrono::steady_clock::time_point m_ParkRequested;
+        // The first status after :MS# can still report no slew ('N'). A GoTo is complete once the mount
+        // reported slewing, or after this time if it never did (a short slew between two polls).
+        static constexpr std::chrono::seconds SLEW_START_TIMEOUT {3};
+        std::chrono::steady_clock::time_point m_SlewRequested;
+        bool m_SlewSeen {true};
 
         enum RefractionState
         {
@@ -82,20 +103,14 @@ class LX200NYX101 : public LX200Generic
             TRACK_KING
         };
 
-        INDI::PropertySwitch MountTypeSP {2};
-        enum MountType
-        {
-            AltAz,
-            Equatorial
-        };
-
         enum ElevationNumber
         {
             OVERHEAD,
             HORIZON
         };
 
-        INDI::PropertySwitch GuideRateSP {3};
+        // Guide rate (x sidereal) in the standard GUIDE_RATE form. The NYX has one rate for both axes.
+        INDI::PropertyNumber GuideRateNP {2};
         // INDI::PropertySwitch HomeSP {1};
         // INDI::PropertySwitch ResetHomeSP {1};
         INDI::PropertyText Report {1};
@@ -128,8 +143,9 @@ class LX200NYX101 : public LX200Generic
         std::vector<std::string> split(const std::string &input, const std::string &regex);
         bool goToPark();
         bool goToUnPark();
-        bool setMountType(int type);
         bool setGuideRate(int rate);
+        static int nearestGuideRate(double rate);
+        void setGuideRateValue(int index);
         bool verboseReport = false;
         void SetPropertyText(INDI::PropertyText propertyTxt, IPState state);
 };

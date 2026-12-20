@@ -75,10 +75,12 @@ install(TARGETS indi_camelot_rotator RUNTIME DESTINATION bin)
 
 # ############### Falcon V2 Rotator ################
 SET(falconv2_SRC
-    pegasus_falconv2.cpp)
+    pegasus_falconv2.cpp
+    ${CMAKE_SOURCE_DIR}/drivers/auxiliary/pegasus_wifi.cpp)
 
 add_executable(indi_falconv2_rotator ${falconv2_SRC})
 target_link_libraries(indi_falconv2_rotator indidriver)
+target_include_directories(indi_falconv2_rotator PRIVATE ${CMAKE_SOURCE_DIR}/drivers/auxiliary)
 install(TARGETS indi_falconv2_rotator RUNTIME DESTINATION bin)
 
 # ############### Wanderer Rotator Lite ################
@@ -108,6 +110,15 @@ add_executable(indi_wanderer_rotator_lite_v2 ${WandererRotatorLiteV2_SRC})
 target_link_libraries(indi_wanderer_rotator_lite_v2 indidriver)
 install(TARGETS indi_wanderer_rotator_lite_v2 RUNTIME DESTINATION bin)
 
+# ############### Wanderer Rotator Pro V2 ################
+SET(WandererRotatorProV2_SRC
+    wanderer_rotator_base.cpp
+    wanderer_rotator_pro_v2.cpp)
+
+add_executable(indi_wanderer_rotator_pro_v2 ${WandererRotatorProV2_SRC})
+target_link_libraries(indi_wanderer_rotator_pro_v2 indidriver)
+install(TARGETS indi_wanderer_rotator_pro_v2 RUNTIME DESTINATION bin)
+
 
 # ############### Integra85 Focusing Rotator ################
 SET(integra_SRC
@@ -124,3 +135,11 @@ SET(deepskydad_fr1_SRC
 add_executable(indi_deepskydad_fr1 ${deepskydad_fr1_SRC})
 target_link_libraries(indi_deepskydad_fr1 indidriver)
 install(TARGETS indi_deepskydad_fr1 RUNTIME DESTINATION bin)
+
+# ############### PlaneWave Rotator ################
+SET(planewave_rotator_SRC
+    planewave_rotator.cpp)
+
+add_executable(indi_planewave_rotator ${planewave_rotator_SRC})
+target_link_libraries(indi_planewave_rotator indidriver ${HTTPLIB_LIBRARY})
+install(TARGETS indi_planewave_rotator RUNTIME DESTINATION bin)

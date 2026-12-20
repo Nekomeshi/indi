@@ -33,7 +33,7 @@ static std::unique_ptr<Rainbow> scope(new Rainbow());
 
 Rainbow::Rainbow() : INDI::Telescope (), GI(this)
 {
-    setVersion(1, 3);
+    setVersion(1, 4);
 
     SetTelescopeCapability(TELESCOPE_CAN_GOTO |
                            TELESCOPE_CAN_SYNC |
@@ -877,7 +877,9 @@ bool Rainbow::setRA(double ra)
     int degrees, minutes;
     double seconds;
 
-    getSexComponentsIID(ra, &degrees, &minutes, &seconds);
+    getSexComponentsIIDRounded(ra, &degrees, &minutes, &seconds, 1);
+    // The rounding of the seconds may carry up to 24 hours, which is 0 hours
+    degrees %= 24;
 
     snprintf(cmd, DRIVER_LEN, ":Sr%02d:%02d:%04.1f#", degrees, minutes, seconds);
 
@@ -897,7 +899,7 @@ bool Rainbow::setDE(double de)
     int degrees, minutes;
     double seconds;
 
-    getSexComponentsIID(de, &degrees, &minutes, &seconds);
+    getSexComponentsIIDRounded(de, &degrees, &minutes, &seconds, 1);
 
     snprintf(cmd, DRIVER_LEN, ":Sd%c%02d*%02d:%04.1f#", de >= 0 ? '+' : '-', std::abs(degrees), minutes, seconds);
 
@@ -963,7 +965,9 @@ bool Rainbow::setAZ(double azimuth)
     int degrees, minutes;
     double seconds;
 
-    getSexComponentsIID(azimuth, &degrees, &minutes, &seconds);
+    getSexComponentsIIDRounded(azimuth, &degrees, &minutes, &seconds, 1);
+    // The rounding of the seconds may carry up to 360 degrees, which is 0 degrees
+    degrees %= 360;
 
     snprintf(cmd, DRIVER_LEN, ":Sz%03d*%02d:%04.1f#", degrees, minutes, seconds);
 
@@ -979,9 +983,10 @@ bool Rainbow::setAL(double altitude)
     int degrees, minutes;
     double seconds;
 
-    getSexComponentsIID(altitude, &degrees, &minutes, &seconds);
+    getSexComponentsIIDRounded(altitude, &degrees, &minutes, &seconds, 1);
 
-    snprintf(cmd, DRIVER_LEN, ":Sa%c%02d*%02d:%04.1f#", degrees >= 0 ? '+' : '-', std::abs(degrees), minutes, seconds);
+    // Take the sign from the altitude, degrees is 0 for altitudes between -1 and 0
+    snprintf(cmd, DRIVER_LEN, ":Sa%c%02d*%02d:%04.1f#", altitude >= 0 ? '+' : '-', std::abs(degrees), minutes, seconds);
 
     return sendCommand(cmd);
 }
@@ -1265,13 +1270,13 @@ IPState Rainbow::guide(Direction direction, uint32_t ms)
             break;
     }
 
-        if (MovementNSSP.getState() == IPS_BUSY || MovementWESP.getState() == IPS_BUSY)
+    if (MovementNSSP.getState() == IPS_BUSY || MovementWESP.getState() == IPS_BUSY)
     {
         LOG_ERROR("Cannot guide while moving.");
         return IPS_ALERT;
     }
 
-      auto directionProperty = direction > North ? MovementWESP : MovementNSSP;
+    auto directionProperty = direction > North ? MovementWESP : MovementNSSP;
 
     // If already moving (no pulse command), then stop movement
     if (directionProperty.getState() == IPS_BUSY)
@@ -1636,7 +1641,7 @@ bool Rainbow::sendScopeLocation()
     // Only update if different from current values
     // and then immediately save to config.
     if (std::abs(LocationNP[LOCATION_LONGITUDE].getValue() - longitude) > 0.001 ||
-        std::abs(LocationNP[LOCATION_LATITUDE].getValue() - latitude) > 0.001)
+            std::abs(LocationNP[LOCATION_LATITUDE].getValue() - latitude) > 0.001)
     {
         LocationNP[LOCATION_LATITUDE].setValue(latitude);
         LocationNP[LOCATION_LONGITUDE].setValue(longitude);
@@ -1667,7 +1672,7 @@ Rainbow::TelescopePierSide Rainbow::getSideOfPier()
 
     char rotationAngle[16] = {0};
 
-    strncpy(rotationAngle, cyResponse + 3, 7);
+    snprintf(rotationAngle, sizeof(rotationAngle), "%.7s", cyResponse + 3);
 
     sscanf(rotationAngle, "%f", &decAxis);
 

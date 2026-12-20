@@ -194,42 +194,61 @@ class SestoSenso2 : public Focuser
         bool setMotorCurrents(const MotorCurrents &currents);
         bool setMotorHold(bool hold);
 
-        // ===== SESTOSENSO 2 Calibration Methods =====
-        // SS2 uses: "Init", "StoreAsMinPos", "GoOutToFindMaxPos", "StoreAsMaxPos"
-        bool initCalibrationSS2();              // Sends: "Init"
-        bool goOutToFindMaxPosSS2();            // Sends: "GoOutToFindMaxPos"
-        bool storeAsMaxPositionSS2();           // Sends: "StoreAsMaxPos"
+        // ===== Calibration Methods =====
+        bool initCalibration();             // Sends: "Init"
+        bool goOutToFindMaxPos();           // Sends: "GoOutToFindMaxPos"
+        bool storeAsMaxPosition();          // Sends: "StoreAsMaxPos"
+        bool storeAsMinPosition();          // Sends: "StoreAsMinPos"
 
-        // ===== SESTOSENSO 3 Manual Calibration Methods =====
-        // SS3 Manual mode uses: "Init-Manual", "StoreAsMinPos", "StoreAsMaxPos-Manual"
-        bool initCalibrationSS3Manual();        // Sends: "Init-Manual"
-        bool storeAsMaxPositionSS3Manual();     // Sends: "StoreAsMaxPos-Manual"
+        bool getModel(std::string &model);
+};
 
-        // ===== SESTOSENSO 3 Semi-Automatic Calibration Methods =====
-        // SS3 Semi-Auto uses: "Init", "StoreAsMinPos", move commands, "GoOutToFindMaxPos", "StoreAsMaxPos"
-        bool initCalibrationSS3SemiAuto();      // Sends: "Init"
-        bool goInToFindMinPosSS3();             // Sends: "GoInToFindMinPos"
-        bool goOutToFindMaxPosSS3();            // Sends: "GoOutToFindMaxPos"
-        bool stopMotorSS3();                    // Sends: "StopMotor"
-        bool storeAsMaxPositionSS3SemiAuto();   // Sends: "StoreAsMaxPos"
-        bool moveInSS3(uint32_t steps);         // Sends: "MoveIn-<steps>"
-        bool moveOutSS3(uint32_t steps);        // Sends: "MoveOut-<steps>"
+/*****************************************************************************************
+ * SestoSenso3 class
+ * Separate class for SestoSenso3 with clean method names (no SS3 suffix needed).
+ * Overrides motion methods to use SS3-specific protocol commands.
+******************************************************************************************/
+class SestoSenso3 : public Focuser
+{
+    public:
+        SestoSenso3(const std::string &name, int port);
 
-        // ===== SESTOSENSO 3 SC Automatic Calibration Methods =====
-        // SS3 SC uses: "start_auto_cal" (fully automatic)
-        bool startAutoCalibrationSS3SC();       // Sends: "start_auto_cal"
-        bool stopCalibrationSS3();              // Sends: "stop_calib"
+        const char *getDeviceName()
+        {
+            return m_Communication->getDeviceName();
+        }
 
-        // ===== Shared Calibration Methods (All Models) =====
-        bool storeAsMinPosition();              // Sends: "StoreAsMinPos" (same for all models)
+        // Motion overrides (SS3-specific protocol)
+        bool goAbsolutePosition(uint32_t position);   // Uses GOTO instead of MOVE_ABS
+        bool isBusy();                                 // Checks BUSY + MST fields
+        bool getAbsolutePosition(uint32_t &position);  // Uses ABS_POS_STEPS
 
-        // SestoSenso3 Recovery Delay
+        // Model detection
+        bool getModel(std::string &model);
+        bool getSubModel(std::string &submodel);
+
+        // Recovery delay
         bool setRecoveryDelay(int32_t delay);
         bool getRecoveryDelay(int32_t &delay);
-        bool getModel(std::string &model); // Added to SestoSenso2
 
-        // SestoSenso3 Model Detection
-        bool getSubModel(std::string &submodel);
+        // Motor settings
+        bool getMotorSettings(MotorRates &rates, MotorCurrents &currents, bool &motorHoldActive);
+        bool setMotorRates(const MotorRates &rates);
+        bool setMotorCurrents(const MotorCurrents &currents);
+        bool setMotorHold(bool hold);
+        bool applyMotorPreset(const std::string &name);
+
+        // ===== Calibration Methods =====
+        bool initCalibrationSemiAuto();     // Sends: "Init"
+        bool goInToFindMinPos();            // Sends: "GoInToFindMinPos"
+        bool goOutToFindMaxPos();           // Sends: "GoOutToFindMaxPos"
+        bool stopMotor();                   // Sends: "StopMotor"
+        bool storeAsMinPosition();          // Sends: "StoreAsMinPos"
+        bool storeAsMaxPosition();          // Sends: "StoreAsMaxPos"
+        bool moveIn(uint32_t steps);        // Sends: "MoveIn-<steps>"
+        bool moveOut(uint32_t steps);       // Sends: "MoveOut-<steps>"
+        bool startAutoCalibration();        // Sends: "start_auto_cal" (SC only)
+        bool stopCalibration();             // Sends: "stop_calib"
 };
 
 /*****************************************************************************************
@@ -241,6 +260,9 @@ class Esatto : public Focuser
     public:
         Esatto(const std::string &name, int port);
 
+        // Motion
+        bool isBusy();                                 // Checks BUSY + MST fields
+
         // Backlash
         bool setBacklash(uint32_t steps);
         bool getBacklash(uint32_t &steps);
@@ -248,6 +270,18 @@ class Esatto : public Focuser
         // Sensors
         bool getVoltageUSB(double &value);
         bool getModel(std::string &model); // Added to Esatto
+
+        // Calibration as the ESATTO web interface starts it, with the focuser fully in on its sensor
+        bool calibrate();
+        // Calibration as the web interface starts it with the sensor not active ("exec"). On an LP the
+        // firmware moves in to the sensor and sets the zero position there.
+        bool calibrateToSensor();
+        // The LP models (MODNAME e.g. "ESATTO2LP") have their sensor at the inner end only. The standard ESATTO 2"
+        // (MODNAME "ESATTO2") has one at each end.
+        bool isLowProfile();
+        bool isCalibrating();
+        // CAL_NUMOF rises by one with each completed calibration, not with an aborted one
+        bool getCalibrationCount(uint32_t &count);
 };
 
 /*****************************************************************************************

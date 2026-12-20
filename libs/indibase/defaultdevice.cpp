@@ -34,6 +34,7 @@
 #include <assert.h>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <pwd.h>
 
 const char *COMMUNICATION_TAB = "Communication";
@@ -256,7 +257,7 @@ int DefaultDevicePrivate::loadINDINicknamesXML(const char *devicename)
     XMLEle *NickXmlRoot = nullptr;
     XMLEle *devicexml = nullptr;
     XMLEle *nickxml = nullptr;
-    static char errmsg[512];
+    static char errmsg[XML_ERROR_SIZE];
     memset(errmsg, 0, sizeof(errmsg)); // Clear anything from prior run
     FILE *fp = fopen(filename.c_str(), "r");
     if (fp)
@@ -343,7 +344,7 @@ int DefaultDevicePrivate::saveINDINicknamesXML(const char *devicename)
     XMLEle *NickXmlRoot = nullptr;
     XMLEle *devicexml = nullptr;
     XMLEle *nickxml = nullptr;
-    static char errmsg[512];
+    static char errmsg[XML_ERROR_SIZE];
     memset(errmsg, 0, sizeof(errmsg)); // Clear anything from prior run
     FILE *fp = fopen(filename.c_str(), "r+");
     if (fp)
@@ -355,7 +356,8 @@ int DefaultDevicePrivate::saveINDINicknamesXML(const char *devicename)
     if (!NickXmlRoot) // empty file, make new root node
         NickXmlRoot = addXMLEle(nullptr, NICK_TAG_ROOT);
 
-    if (strcmp(tagXMLEle(NickXmlRoot), NICK_TAG_ROOT) != 0) {
+    if (strcmp(tagXMLEle(NickXmlRoot), NICK_TAG_ROOT) != 0)
+    {
         // Unexpected tag, clear and make new
         delXMLEle(NickXmlRoot);
         NickXmlRoot = addXMLEle(nullptr, NICK_TAG_ROOT);
@@ -402,8 +404,12 @@ int DefaultDevicePrivate::saveINDINicknamesXML(const char *devicename)
         editXMLEle(nickxml, kv.second.c_str());
     }
 
-    // Reopen for writng and truncate file
-    fp = freopen(filename.c_str(), "w+", fp);
+    // Reopen for writing and truncate file.
+    // freopen requires a valid FILE* — if the file didn't exist, fp is null, so fall back to fopen.
+    if (fp)
+        fp = freopen(filename.c_str(), "w+", fp);
+    else
+        fp = fopen(filename.c_str(), "w+");
     if (fp)
     {
         prXMLEle(fp, NickXmlRoot, 0);
@@ -583,6 +589,20 @@ bool DefaultDevice::saveConfig(bool silent, const char *property)
         XMLEle *ep         = nullptr;
         bool propertySaved = false;
 
+        // Check that the saved members match the current property members. If members were added or
+        // removed since the configuration was written (e.g. new baud rates), editing the saved members
+        // in place would drop the new ones, so the whole configuration must be saved instead.
+        auto savedLayoutMatches = [&ep](const auto &oneProperty)
+        {
+            size_t savedCount = 0;
+            for (XMLEle *oneElement = nextXMLEle(ep, 1); oneElement != nullptr; oneElement = nextXMLEle(ep, 0), savedCount++)
+            {
+                if (oneProperty.findWidgetByName(findXMLAttValu(oneElement, "name")) == nullptr)
+                    return false;
+            }
+            return savedCount == oneProperty.count();
+        };
+
         for (ep = nextXMLEle(root, 1); ep != nullptr; ep = nextXMLEle(root, 0))
         {
             const char *elemName = findXMLAttValu(ep, "name");
@@ -598,6 +618,12 @@ bool DefaultDevice::saveConfig(bool silent, const char *property)
                 {
                     delXMLEle(root);
                     return false;
+                }
+
+                if (!savedLayoutMatches(svp))
+                {
+                    delXMLEle(root);
+                    return saveConfig(silent);
                 }
 
                 XMLEle *sw = nullptr;
@@ -626,6 +652,12 @@ bool DefaultDevice::saveConfig(bool silent, const char *property)
                     return false;
                 }
 
+                if (!savedLayoutMatches(nvp))
+                {
+                    delXMLEle(root);
+                    return saveConfig(silent);
+                }
+
                 XMLEle *np = nullptr;
                 for (np = nextXMLEle(ep, 1); np != nullptr; np = nextXMLEle(ep, 0))
                 {
@@ -648,6 +680,12 @@ bool DefaultDevice::saveConfig(bool silent, const char *property)
                 {
                     delXMLEle(root);
                     return false;
+                }
+
+                if (!savedLayoutMatches(tvp))
+                {
+                    delXMLEle(root);
+                    return saveConfig(silent);
                 }
 
                 XMLEle *tp = nullptr;
@@ -1130,9 +1168,28 @@ bool DefaultDevice::initProperties()
     snprintf(interfaceStr, 16, "%d", getDriverInterface());
 
     // Connection Mode
-    d->ConnectionModeSP.onUpdate([d]()
+    d->ConnectionModeSP.onUpdate([this, d]()
     {
         int activeConnectionMode = d->ConnectionModeSP.findOnSwitchIndex();
+
+        // Never change the port under a connected driver.
+        if (isConnected())
+        {
+            auto it = std::find(d->connections.begin(), d->connections.end(), d->activeConnection);
+            int current = (it == d->connections.end()) ? -1 : static_cast<int>(std::distance(d->connections.begin(), it));
+            if (activeConnectionMode != current)
+            {
+                LOG_WARN("Disconnect the device before changing the connection mode.");
+                d->ConnectionModeSP.reset();
+                if (current >= 0)
+                    d->ConnectionModeSP[current].setState(ISS_ON);
+                d->ConnectionModeSP.setState(IPS_ALERT);
+            }
+            else
+                d->ConnectionModeSP.setState(IPS_OK); // same mode re-sent, e.g. by a config load
+            d->ConnectionModeSP.apply();
+            return;
+        }
 
         if (activeConnectionMode >= 0 && activeConnectionMode < static_cast<int>(d->connections.size()))
         {
@@ -1565,7 +1622,8 @@ void DefaultDevice::setDeviceNickname(const char *nick)
     if (nick)
         n = nick;
 
-    if (n.rfind(def, 0) == 0) { // Remove prefix if nick is full name
+    if (n.rfind(def, 0) == 0)   // Remove prefix if nick is full name
+    {
         n = n.substr(def.length());
     }
     // If prefix was removed, remove the space left over
@@ -1616,10 +1674,12 @@ const char *DefaultDevice::lookupDeviceNicknameFromId(const char *identifier, co
     return "";
 }
 
-void DefaultDevice::setDeviceNicknameFromId(const char *identifier)
+bool DefaultDevice::setDeviceNicknameFromId(const char *identifier)
 {
-    // Set nickname even if null, to set the default name
-    setDeviceNickname(lookupDeviceNicknameFromId(identifier));
+    const char *nick = lookupDeviceNicknameFromId(identifier);
+    bool hasNickname = (nick && *nick);
+    setDeviceNickname(nick);
+    return hasNickname;
 }
 
 void DefaultDevice::saveNicknameId(const char *nickname, const char *identifier)

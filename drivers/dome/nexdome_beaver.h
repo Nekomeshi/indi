@@ -49,6 +49,7 @@ class Beaver : public INDI::Dome
         virtual IPState Move(DomeDirection dir, DomeMotionCommand operation) override;
         virtual bool SetCurrentPark() override;
         virtual bool SetDefaultPark() override;
+        virtual bool Sync(double az) override;
 
         // Shutter
         virtual IPState ControlShutter(ShutterOperation operation) override;
@@ -93,21 +94,26 @@ class Beaver : public INDI::Dome
         ///////////////////////////////////////////////////////////////////////////////
         bool rotatorGotoAz(double az);
         bool rotatorGetAz();
-        bool rotatorSyncAZ(double az);
         bool rotatorSetHome(double az);
         bool rotatorSetPark(double az);
         bool rotatorGotoPark();
         bool rotatorGotoHome();
         bool rotatorMeasureHome();
         bool rotatorFindHome();
+        bool rotatorFullMeasure();
         bool rotatorIsHome();
         bool rotatorIsParked();
         bool rotatorUnPark();
         bool rotatorSetPark();
         bool abortAll();
+        bool rotatorAbort();
 
         bool rotatorGetSettings();
         bool rotatorSetSettings(double maxSpeed, double minSpeed, double acceleration, double timeout);
+        bool rotatorGetMotorPower();
+        bool rotatorSetMotorPower(double movePower, double stopPower);
+        bool rotatorApplyMotorPower(bool parked);
+        bool rotatorApplyStopPower(double stopPower);
 
         ///////////////////////////////////////////////////////////////////////////////
         /// Shutter Motion Control
@@ -153,18 +159,23 @@ class Beaver : public INDI::Dome
         // Shutter Status
         INDI::PropertyText ShutterStatusTP {1};
         // Rotator Calibration
-        INDI::PropertySwitch RotatorCalibrationSP {2};
+        INDI::PropertySwitch RotatorCalibrationSP {3};
         enum
         {
             ROTATOR_HOME_FIND,
-            ROTATOR_HOME_MEASURE
+            ROTATOR_HOME_MEASURE,
+            ROTATOR_FULL_MEASURE
         };
+        // Rotator Abort
+        INDI::PropertySwitch RotatorAbortSP {1};
         // Shutter Calibration
         INDI::PropertySwitch ShutterCalibrationSP {1};
         enum
         {
             SHUTTER_HOME_FIND
         };
+        // Shutter Abort
+        INDI::PropertySwitch ShutterAbortSP {1};
         // Shutter Configuration
         INDI::PropertyNumber ShutterSettingsNP {4};
         enum
@@ -186,10 +197,24 @@ class Beaver : public INDI::Dome
             ROTATOR_TIMEOUT
         };
 
+        // Rotator Motor Power
+        INDI::PropertyNumber MotorPowerNP {2};
+        enum
+        {
+            MOTOR_MOVE_POWER,
+            MOTOR_STOP_POWER
+        };
+        // Rotator disable holding power before parking
+        INDI::PropertySwitch ParkHoldOffSP {2};
+
         ///////////////////////////////////////////////////////////////////////
         /// Private Variables
         ///////////////////////////////////////////////////////////////////////
         double m_TargetRotatorAz {-1};
+        bool m_HasMotorPower {false};
+        // Motor power currently set in the controller
+        double m_MovePower {-1};
+        double m_StopPower {-1};
 
         /////////////////////////////////////////////////////////////////////////////
         /// Static Helper Values

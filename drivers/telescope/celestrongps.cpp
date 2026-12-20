@@ -56,7 +56,7 @@ static std::unique_ptr<CelestronGPS> telescope(new CelestronGPS());
 
 CelestronGPS::CelestronGPS() : GI(this), FI(this)
 {
-    setVersion(3, 6); // update libindi/drivers.xml as well
+    setVersion(3, 7); // update libindi/drivers.xml as well
 
 
     fwInfo.Version           = "Invalid";
@@ -242,20 +242,18 @@ bool CelestronGPS::initProperties()
 
 void CelestronGPS::ISGetProperties(const char *dev)
 {
-    static bool configLoaded = false;
-
     if (dev != nullptr && strcmp(dev, getDeviceName()) != 0)
         return;
+
+    // Load the config for the first client only, so another client connecting does not revert changes.
+    const bool firstClient = !isInitializationComplete();
 
     INDI::Telescope::ISGetProperties(dev);
 
     defineProperty(&UseHibernateSP);
     defineProperty(&CelestronTrackModeSP);
-    if (configLoaded == false)
-    {
-        configLoaded = true;
+    if (firstClient)
         loadConfig(true, "Hibernate");
-    }
 }
 
 bool CelestronGPS::updateProperties()
@@ -275,11 +273,7 @@ bool CelestronGPS::updateProperties()
             IUSaveText(&FirmwareT[FW_CAN_AUX], canAuxGuide ? "Mount" : "Time Guide");
             IUSaveText(&FirmwareT[FW_HAS_FOC], fwInfo.hasFocuser ? "True" : "False");
 
-            if (!fwInfo.isGem)
-            {
-                MountTypeSP.reset();
-                MountTypeSP[MOUNT_EQ_FORK].setState(ISS_ON);
-            }
+            setMountType(fwInfo.isGem ? MOUNT_EQ_GEM : MOUNT_EQ_FORK);
 
             usePreciseCoords = (checkMinVersion(2.2, "usePreciseCoords"));
             // set the default switch index, will be updated from the mount if possible

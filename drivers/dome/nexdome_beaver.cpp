@@ -40,8 +40,8 @@ static std::unique_ptr<Beaver> dome(new Beaver());
 
 Beaver::Beaver()
 {
-    setVersion(1, 1);
-    SetDomeCapability(DOME_CAN_ABORT | DOME_CAN_ABS_MOVE | DOME_CAN_REL_MOVE | DOME_CAN_PARK);
+    setVersion(1, 2);
+    SetDomeCapability(DOME_CAN_ABORT | DOME_CAN_ABS_MOVE | DOME_CAN_REL_MOVE | DOME_CAN_PARK | DOME_CAN_SYNC);
 
     setDomeConnection(CONNECTION_TCP | CONNECTION_SERIAL);
 }
@@ -88,8 +88,13 @@ bool Beaver::initProperties()
     // Rotator Calibrations
     RotatorCalibrationSP[ROTATOR_HOME_FIND].fill("ROTATOR_HOME_FIND", "Find Home", ISS_OFF);
     RotatorCalibrationSP[ROTATOR_HOME_MEASURE].fill("ROTATOR_HOME_MEASURE", "Measure Home", ISS_OFF);
+    RotatorCalibrationSP[ROTATOR_FULL_MEASURE].fill("ROTATOR_FULL_MEASURE", "Full Measurement", ISS_OFF);
     RotatorCalibrationSP.fill(getDefaultName(), "ROTATOR_CALIBRATION", "Rotator", ROTATOR_TAB, IP_RW, ISR_ATMOST1, 60,
                               IPS_IDLE);
+
+    // Rotator Abort
+    RotatorAbortSP[0].fill("ROTATOR_ABORT", "Abort", ISS_OFF);
+    RotatorAbortSP.fill(getDefaultName(), "ROTATOR_ABORT", "Rotator", ROTATOR_TAB, IP_RW, ISR_ATMOST1, 60, IPS_IDLE);
 
     // Rotator Settings
     RotatorSettingsNP[ROTATOR_MAX_SPEED].fill("ROTATOR_MAX_SPEED", "Max Speed (m/s)", "%.f", 1, 1000, 10, 800);
@@ -98,12 +103,27 @@ bool Beaver::initProperties()
     RotatorSettingsNP[ROTATOR_TIMEOUT].fill("ROTATOR_TIMEOUT", "Timeout (s)", "%.f", 1, 1000, 10, 83);
     RotatorSettingsNP.fill(getDeviceName(), "ROTATOR_SETTINGS", "Settings", ROTATOR_TAB, IP_RW, 60, IPS_IDLE);
 
+    // Rotator motor power
+    MotorPowerNP[MOTOR_MOVE_POWER].fill("MOTOR_MOVE_POWER", "Moving (%)", "%.f", 0, 100, 5, 100);
+    MotorPowerNP[MOTOR_STOP_POWER].fill("MOTOR_STOP_POWER", "Holding (%)", "%.f", 0, 30, 5, 0);
+    MotorPowerNP.fill(getDeviceName(), "ROTATOR_MOTOR_POWER", "Motor Power", ROTATOR_TAB, IP_RW, 60, IPS_IDLE);
+
+    // Rotator disable holding power before parking
+    ParkHoldOffSP[INDI_ENABLED].fill("INDI_ENABLED", "Enabled", ISS_ON);
+    ParkHoldOffSP[INDI_DISABLED].fill("INDI_DISABLED", "Disabled", ISS_OFF);
+    ParkHoldOffSP.fill(getDeviceName(), "ROTATOR_PARK_HOLD_OFF", "Hold Off on Park", ROTATOR_TAB, IP_RW, ISR_1OFMANY, 60,
+                       IPS_IDLE);
+
     ///////////////////////////////////////////////////////////////////////////////////////////////
     // Shutter settings tab
     ///////////////////////////////////////////////////////////////////////////////////////////////
     // Shutter Home (calibrate, reset)
     ShutterCalibrationSP[SHUTTER_HOME_FIND].fill("SHUTTER_HOME_FIND", "AutoCalibrate", ISS_OFF);
     ShutterCalibrationSP.fill(getDeviceName(), "SHUTTER_CALIBRATION", "Shutter", SHUTTER_TAB, IP_RW, ISR_ATMOST1, 60, IPS_IDLE);
+
+    // Shutter Abort
+    ShutterAbortSP[0].fill("SHUTTER_ABORT", "Abort", ISS_OFF);
+    ShutterAbortSP.fill(getDeviceName(), "SHUTTER_ABORT", "Shutter", SHUTTER_TAB, IP_RW, ISR_ATMOST1, 60, IPS_IDLE);
 
     // Shutter Settings
     ShutterSettingsNP[SHUTTER_MAX_SPEED].fill("SHUTTER_MAX_SPEED", "Max Speed (m/s)", "%.f", 1, 1000, 10, 800);
@@ -129,7 +149,6 @@ bool Beaver::initProperties()
     tcpConnection->setDefaultHost("192.168.1.1");
     tcpConnection->setDefaultPort(10000);
     tcpConnection->setConnectionType(Connection::TCP::TYPE_UDP);
-    tty_set_generic_udp_format(1);
     addDebugControl();
     return true;
 }
@@ -158,12 +177,19 @@ bool Beaver::updateProperties()
         defineProperty(HomePositionNP);
         defineProperty(HomeOptionsSP);
         defineProperty(RotatorCalibrationSP);
+        defineProperty(RotatorAbortSP);
         defineProperty(GotoHomeSP);
         defineProperty(RotatorSettingsNP);
+        if (m_HasMotorPower)
+        {
+            defineProperty(MotorPowerNP);
+            defineProperty(ParkHoldOffSP);
+        }
         defineProperty(RotatorStatusTP);
         if (shutterOnLine())
         {
             defineProperty(ShutterCalibrationSP);
+            defineProperty(ShutterAbortSP);
             defineProperty(ShutterSettingsNP);
             defineProperty(ShutterSettingsTimeoutNP);
             defineProperty(ShutterStatusTP);
@@ -174,13 +200,17 @@ bool Beaver::updateProperties()
     {
         deleteProperty(VersionTP.getName());
         deleteProperty(RotatorCalibrationSP.getName());
+        deleteProperty(RotatorAbortSP.getName());
         deleteProperty(GotoHomeSP.getName());
         deleteProperty(HomePositionNP.getName());
         deleteProperty(HomeOptionsSP.getName());
         deleteProperty(RotatorSettingsNP.getName());
+        deleteProperty(MotorPowerNP.getName());
+        deleteProperty(ParkHoldOffSP.getName());
         deleteProperty(ShutterSettingsTimeoutNP.getName());
         deleteProperty(RotatorStatusTP.getName());
         deleteProperty(ShutterCalibrationSP.getName());
+        deleteProperty(ShutterAbortSP.getName());
         deleteProperty(ShutterSettingsNP.getName());
         deleteProperty(ShutterStatusTP.getName());
         deleteProperty(ShutterVoltsNP.getName());
@@ -195,6 +225,15 @@ bool Beaver::updateProperties()
 //////////////////////////////////////////////////////////////////////////////
 bool Beaver::Handshake()
 {
+    // tty_generic_udp_format is a process-global flag in indicom.c: it must
+    // only be on while the active connection is really our UDP socket. Left
+    // on unconditionally (as it used to be, set once in initProperties()) it
+    // also hijacks the serial connection's tty_nread_section reads, which
+    // then do a single non-looping datagram-style read instead of accumulating
+    // bytes until the stop character, corrupting any reply that arrives
+    // split across more than one low-level USB-serial read.
+    tty_set_generic_udp_format(getActiveConnection() == tcpConnection ? 1 : 0);
+
     if (echo())
     {
         // Check if shutter is online
@@ -234,9 +273,16 @@ bool Beaver::echo()
     }
     std::string resString = result;
     LOGF_DEBUG("Version string returned %s", resString.c_str());
-    std::regex e(R"(.*:\d*:(.*))");
+    // model code and version, e.g. 7:1.1.5 on a Beaver rotator, 0:1.2.0 Caterpillar3mp ... on a Caterpillar
+    std::regex e(R"(.*:(\d*):(.*))");
     std::sregex_iterator iter(resString.begin(), resString.end(), e);
-    VersionTP[0].setText((*iter)[1]);
+    if (iter == std::sregex_iterator())
+    {
+        LOGF_ERROR("Unexpected version response: %s", resString.c_str());
+        return false;
+    }
+    const bool isBeaverRotator = (*iter)[1] == "7";
+    VersionTP[0].setText((*iter)[2]);
 
     // retrieve the current az from the dome
     if (rotatorGetAz())
@@ -266,6 +312,14 @@ bool Beaver::echo()
     if (!rotatorGetSettings())
         return false;
 
+    // get current rotator motor power (only the Beaver rotator has a TMC2660 driver, never probe other models)
+    m_HasMotorPower = isBeaverRotator && rotatorGetMotorPower();
+    // prefer the saved holding power, while parked the controller only reports the parked power
+    double savedStopPower = 0;
+    if (m_HasMotorPower && IUGetConfigNumber(getDeviceName(), MotorPowerNP.getName(),
+            MotorPowerNP[MOTOR_STOP_POWER].getName(), &savedStopPower) == 0)
+        MotorPowerNP[MOTOR_STOP_POWER].setValue(savedStopPower);
+
     // get current shutter settings
     if (shutterOnLine())
     {
@@ -287,6 +341,7 @@ bool Beaver::ISNewSwitch(const char *dev, const char *name, ISState *states, cha
         /////////////////////////////////////////////
         if (RotatorCalibrationSP.isNameMatch(name))
         {
+            bool wasMoving = getDomeState() == DOME_MOVING;
             RotatorCalibrationSP.update(states, names, n);
             bool rc = false;
             switch (RotatorCalibrationSP.findOnSwitchIndex())
@@ -300,8 +355,54 @@ bool Beaver::ISNewSwitch(const char *dev, const char *name, ISState *states, cha
                     rc = rotatorMeasureHome();
                     RotatorCalibrationSP.setState(rc ? IPS_BUSY : IPS_ALERT);
                     break;
+
+                case ROTATOR_FULL_MEASURE:
+                    rc = rotatorFullMeasure();
+                    RotatorCalibrationSP.setState(rc ? IPS_BUSY : IPS_ALERT);
+                    break;
+
+                default:
+                    // Button toggled off while the dome was still moving: treat it as an abort request,
+                    // otherwise the switch goes idle in the UI while the dome keeps calibrating regardless.
+                    // Checked against actual dome motion (not just this property's state), since a rejected
+                    // re-start attempt (dome already busy) leaves the property in IPS_ALERT, not IPS_BUSY.
+                    if (wasMoving)
+                    {
+                        rc = abortAll();
+                        RotatorCalibrationSP.setState(rc ? IPS_IDLE : IPS_ALERT);
+                    }
+                    break;
             }
             RotatorCalibrationSP.apply();
+            return true;
+        }
+
+        /////////////////////////////////////////////
+        // Rotator Hold Off on Park
+        /////////////////////////////////////////////
+        if (ParkHoldOffSP.isNameMatch(name))
+        {
+            if (!ParkHoldOffSP.update(states, names, n))
+            {
+                ParkHoldOffSP.setState(IPS_ALERT);
+                ParkHoldOffSP.apply();
+                return true;
+            }
+            ParkHoldOffSP.setState(rotatorApplyMotorPower(isParked()) ? IPS_OK : IPS_ALERT);
+            ParkHoldOffSP.apply();
+            saveConfig(ParkHoldOffSP);
+            return true;
+        }
+
+        /////////////////////////////////////////////
+        // Rotator Abort
+        /////////////////////////////////////////////
+        if (RotatorAbortSP.isNameMatch(name))
+        {
+            RotatorAbortSP.update(states, names, n);
+            bool rc = rotatorAbort();
+            RotatorAbortSP.setState(rc ? IPS_OK : IPS_ALERT);
+            RotatorAbortSP.apply();
             return true;
         }
 
@@ -360,6 +461,18 @@ bool Beaver::ISNewSwitch(const char *dev, const char *name, ISState *states, cha
             ShutterCalibrationSP.apply();
             return true;
         }
+
+        /////////////////////////////////////////////
+        // Shutter Abort
+        /////////////////////////////////////////////
+        if (ShutterAbortSP.isNameMatch(name))
+        {
+            ShutterAbortSP.update(states, names, n);
+            bool rc = shutterAbort();
+            ShutterAbortSP.setState(rc ? IPS_OK : IPS_ALERT);
+            ShutterAbortSP.apply();
+            return true;
+        }
     }
 
     return INDI::Dome::ISNewSwitch(dev, name, states, names, n);
@@ -384,6 +497,23 @@ bool Beaver::ISNewNumber(const char *dev, const char *name, double values[], cha
                                        RotatorSettingsNP[ROTATOR_TIMEOUT].getValue()
                                                          ) ? IPS_OK : IPS_ALERT);
             RotatorSettingsNP.apply();
+            return true;
+        }
+
+        /////////////////////////////////////////////
+        // Rotator Motor Power
+        /////////////////////////////////////////////
+        if (MotorPowerNP.isNameMatch(name))
+        {
+            if (!MotorPowerNP.update(values, names, n))
+            {
+                MotorPowerNP.setState(IPS_ALERT);
+                MotorPowerNP.apply();
+                return true;
+            }
+            MotorPowerNP.setState(rotatorApplyMotorPower(isParked()) ? IPS_OK : IPS_ALERT);
+            MotorPowerNP.apply();
+            saveConfig(MotorPowerNP);
             return true;
         }
 
@@ -506,6 +636,16 @@ void Beaver::TimerHit()
         }
         // Finding Home completed
         else if (!strcmp(RotatorStatusTP[0].getText(), "Finding Home"))
+        {
+            setDomeState(DOME_IDLE);
+            RotatorCalibrationSP.setState(IPS_OK);
+            RotatorCalibrationSP.apply();
+            std::string rStatus = "Home";
+            RotatorStatusTP[0].setText(rStatus);
+            RotatorStatusTP.setState(IPS_OK);
+        }
+        // Full dome measurement completed
+        else if (!strcmp(RotatorStatusTP[0].getText(), "Measuring Full Dome"))
         {
             setDomeState(DOME_IDLE);
             RotatorCalibrationSP.setState(IPS_OK);
@@ -709,6 +849,12 @@ IPState Beaver::ControlShutter(ShutterOperation operation)
 bool Beaver::saveConfigItems(FILE *fp)
 {
     INDI::Dome::saveConfigItems(fp);
+    // Saved here as well, while parked the controller only holds the parked power
+    if (m_HasMotorPower)
+    {
+        MotorPowerNP.save(fp);
+        ParkHoldOffSP.save(fp);
+    }
     return true;
 }
 
@@ -743,6 +889,35 @@ bool Beaver::rotatorGetAz()
 }
 
 /////////////////////////////////////////////////////////////////////////////
+/// sync rotator az position (no motion)
+/////////////////////////////////////////////////////////////////////////////
+bool Beaver::Sync(double az)
+{
+    uint16_t domeStatus = 0;
+    if (!getDomeStatus(domeStatus))
+    {
+        LOG_ERROR("Cannot sync, failed to read the rotator status");
+        return false;
+    }
+    if (domeStatus & DOME_STATUS_ROTATOR_MOVING)
+    {
+        LOG_ERROR("Cannot sync while rotator is moving");
+        return false;
+    }
+
+    char cmd[DRIVER_LEN] = {0};
+    double res = -1;
+    snprintf(cmd, DRIVER_LEN, "!dome setaz %.2f#", range360(az));
+    if (sendCommand(cmd, res) && res == 0)
+    {
+        LOGF_INFO("Dome synced to: %.2f", az);
+        return rotatorGetAz();
+    }
+    LOGF_ERROR("Problem syncing dome to: %.2f", az);
+    return false;
+}
+
+/////////////////////////////////////////////////////////////////////////////
 /// Set home offset
 /////////////////////////////////////////////////////////////////////////////
 bool Beaver::rotatorSetHome(double az)
@@ -764,24 +939,24 @@ bool Beaver::rotatorSetHome(double az)
 IPState Beaver::Park()
 {
     double res;
+    // set parked holding power first, applied at once and again when the park motion ends.
+    // Save the holding power to config before that, while parked the controller only reports the parked power.
+    if (m_HasMotorPower)
+    {
+        saveConfig(MotorPowerNP);
+        if (!rotatorApplyMotorPower(true))
+            LOG_WARN("Could not set parked holding power");
+    }
     if (sendCommand("!dome gopark#", res))
     {
         std::string rStatus = "Parking";
         RotatorStatusTP[0].setText(rStatus);
         RotatorStatusTP.apply();
-        // check shutter policy
-        if (shutterOnLine() && (ShutterParkPolicySP[SHUTTER_CLOSE_ON_PARK].getState() == ISS_ON))
-        {
-            if(ControlShutter(SHUTTER_CLOSE))
-            {
-                DomeShutterSP[SHUTTER_OPEN].setState(ISS_OFF);
-                DomeShutterSP[SHUTTER_CLOSE].setState(ISS_ON);
-            }
-            else
-                return IPS_ALERT;
-        }
         return IPS_BUSY;
     }
+    // the park did not start, the dome stays unparked
+    if (m_HasMotorPower && !rotatorApplyMotorPower(false))
+        LOG_WARN("Could not restore holding power");
     return IPS_ALERT;
 }
 
@@ -790,20 +965,12 @@ IPState Beaver::Park()
 /////////////////////////////////////////////////////////////////////////////
 IPState Beaver::UnPark()
 {
+    // restore holding power, applied at once while the rotator is idle
+    if (m_HasMotorPower && !rotatorApplyMotorPower(false))
+        LOG_WARN("Could not restore holding power");
     std::string rStatus = "unParked";
     RotatorStatusTP[0].setText(rStatus);
     RotatorStatusTP.apply();
-    // check shutter policy
-    if (shutterOnLine() && (ShutterParkPolicySP[SHUTTER_OPEN_ON_UNPARK].getState() == ISS_ON))
-    {
-        if(ControlShutter(SHUTTER_OPEN))
-        {
-            DomeShutterSP[SHUTTER_OPEN].setState(ISS_ON);
-            DomeShutterSP[SHUTTER_CLOSE].setState(ISS_OFF);
-        }
-        else
-            return IPS_ALERT;
-    }
     return IPS_OK;
 }
 
@@ -887,6 +1054,11 @@ bool Beaver::rotatorMeasureHome()
     double res = 0;
     if (sendCommand("!dome autocalrot 1#", res))
     {
+        if (res < 0)
+        {
+            LOGF_ERROR("Rotator refused to start measuring home, error code: %.0f", res);
+            return false;
+        }
         setDomeState(DOME_MOVING);
         std::string rStatus = "Measuring Home";
         RotatorStatusTP[0].setText(rStatus);
@@ -904,8 +1076,36 @@ bool Beaver::rotatorFindHome()
     double res = 0;
     if (sendCommand("!dome autocalrot 0#", res))
     {
+        if (res < 0)
+        {
+            LOGF_ERROR("Rotator refused to start finding home, error code: %.0f", res);
+            return false;
+        }
         setDomeState(DOME_MOVING);
         std::string rStatus = "Finding Home";
+        RotatorStatusTP[0].setText(rStatus);
+        RotatorStatusTP.apply();
+        return true;
+    }
+    return false;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// full dome measurement: one complete turn to measure steps/degree plus
+/// home position, then a final home measurement pass
+/////////////////////////////////////////////////////////////////////////////
+bool Beaver::rotatorFullMeasure()
+{
+    double res = 0;
+    if (sendCommand("!dome autocalrot 2#", res))
+    {
+        if (res < 0)
+        {
+            LOGF_ERROR("Rotator refused to start full measurement, error code: %.0f", res);
+            return false;
+        }
+        setDomeState(DOME_MOVING);
+        std::string rStatus = "Measuring Full Dome";
         RotatorStatusTP[0].setText(rStatus);
         RotatorStatusTP.apply();
         return true;
@@ -1001,7 +1201,13 @@ bool Beaver::shutterOnLine()
 //////////////////////////////////////////////////////////////////////////////
 bool Beaver::Abort()
 {
-    return abortAll();
+    // an aborted park leaves the dome unparked, so restore its holding power.
+    // While the rotator is still slowing down it is only stored and applies when the motion ends.
+    bool parking = getDomeState() == DOME_PARKING;
+    bool rc = abortAll();
+    if (parking && m_HasMotorPower && !rotatorApplyMotorPower(false))
+        LOG_WARN("Could not restore holding power");
+    return rc;
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1011,6 +1217,25 @@ bool Beaver::abortAll()
 {
     double res = 0;
     if (sendCommand("!dome abort 1 1 1#", res))
+    {
+        std::string rStatus = "Idle";
+        RotatorStatusTP[0].setText(rStatus);
+        RotatorStatusTP.apply();
+        if (!rotatorGetAz())
+            return false;
+        return true;
+    }
+
+    return false;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// abort rotator only
+/////////////////////////////////////////////////////////////////////////////
+bool Beaver::rotatorAbort()
+{
+    double res = 0;
+    if (sendCommand("!dome abort 0 1#", res))
     {
         std::string rStatus = "Idle";
         RotatorStatusTP[0].setText(rStatus);
@@ -1235,6 +1460,117 @@ bool Beaver::rotatorGetSettings()
 }
 
 /////////////////////////////////////////////////////////////////////////////
+/// Rotator get motor power
+/////////////////////////////////////////////////////////////////////////////
+bool Beaver::rotatorGetMotorPower()
+{
+    double res;
+    if (!sendCommand("!tmc2660 getmovepow#", res))
+    {
+        LOG_DEBUG("Rotator does not report motor power");
+        return false;
+    }
+    else
+    {
+        MotorPowerNP[MOTOR_MOVE_POWER].setValue(res);
+        m_MovePower = res;
+        LOGF_DEBUG("Rotator reports moving power of: %.f", res);
+    }
+    if (!sendCommand("!tmc2660 getstoppow#", res))
+    {
+        LOG_ERROR("Problem getting rotator holding power");
+        return false;
+    }
+    else
+    {
+        MotorPowerNP[MOTOR_STOP_POWER].setValue(res);
+        m_StopPower = res;
+        LOGF_DEBUG("Rotator reports holding power of: %.f", res);
+    }
+    MotorPowerNP.apply();
+
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Rotator set motor power
+/////////////////////////////////////////////////////////////////////////////
+bool Beaver::rotatorSetMotorPower(double movePower, double stopPower)
+{
+    char cmd[DRIVER_LEN] = {0};
+    double res;
+
+    // nothing to write if the controller already has these values
+    if (movePower == m_MovePower && stopPower == m_StopPower)
+        return true;
+
+    snprintf(cmd, DRIVER_LEN, "!tmc2660 setmovepow %.f#", movePower);
+    if (!sendCommand(cmd, res))
+    {
+        LOG_ERROR("Problem setting rotator moving power");
+        return false;
+    }
+    m_MovePower = movePower;
+    snprintf(cmd, DRIVER_LEN, "!tmc2660 setstoppow %.f#", stopPower);
+    if (!sendCommand(cmd, res))
+    {
+        LOG_ERROR("Problem setting rotator holding power");
+        return false;
+    }
+    m_StopPower = stopPower;
+    if(!sendCommand("!seletek savefs#", res))
+    {
+        LOG_ERROR("dome could not savefs");
+        return false;
+    }
+
+    // the controller applies holding power when a motion ends, apply it now if the rotator is idle.
+    // Not while loading the configuration, that must never power the motor.
+    uint16_t domeStatus = 0;
+    if (!isConfigLoading() && getDomeStatus(domeStatus) && !(domeStatus & DOME_STATUS_ROTATOR_MOVING))
+    {
+        if (!rotatorApplyStopPower(stopPower))
+        {
+            LOG_ERROR("Problem applying rotator holding power");
+            return false;
+        }
+        LOGF_INFO("Rotator motor power set to moving %.f%%, holding %.f%%", movePower, stopPower);
+    }
+    else
+        LOGF_INFO("Rotator motor power set to moving %.f%%, holding %.f%%. Holding power applies when the move ends.",
+                  movePower, stopPower);
+
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Rotator apply holding power now (rotator must be idle)
+/////////////////////////////////////////////////////////////////////////////
+bool Beaver::rotatorApplyStopPower(double stopPower)
+{
+    double res;
+    // disable switches the motor driver off
+    if (stopPower == 0)
+        return sendCommand("!tmc2660 disable#", res) && res >= 0;
+
+    // estop while idle only applies the holding current, enable switches the driver on if it was off
+    if (!sendCommand("!tmc2660 estop#", res) || res < 0)
+        return false;
+    return sendCommand("!tmc2660 enable#", res) && res >= 0;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Rotator apply motor power for parked or unparked state
+/////////////////////////////////////////////////////////////////////////////
+bool Beaver::rotatorApplyMotorPower(bool parked)
+{
+    double stopPower = MotorPowerNP[MOTOR_STOP_POWER].getValue();
+    if (parked && ParkHoldOffSP[INDI_ENABLED].getState() == ISS_ON)
+        stopPower = 0;
+    return rotatorSetMotorPower(MotorPowerNP[MOTOR_MOVE_POWER].getValue(), stopPower);
+}
+
+/////////////////////////////////////////////////////////////////////////////
 ///
 /////////////////////////////////////////////////////////////////////////////
 bool Beaver::shutterFindHome()
@@ -1270,7 +1606,11 @@ bool Beaver::sendRawCommand(const char * cmd, char * response)
 
         if (rc != TTY_OK)
         {
-            // wait and try again
+            // Response didn't arrive whole 
+            // Drop whatever is still pending before resending, otherwise the next
+            // read picks up the tail of this reply and misreads it as the
+            // answer to the retry.
+            tcflush(PortFD, TCIFLUSH);
             usleep(100000);
             continue;
         }
