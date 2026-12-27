@@ -55,7 +55,7 @@ void TeleSkymapBT2PyCppModule::setArg(void *arg)
     sCBArg = arg;
 }
 
-void debugWrite(char *msg)
+void debugWrite(const char *msg)
 {
     FILE *fp = fopen("AAAA.txt", "at");
     if(fp != nullptr){

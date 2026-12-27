@@ -36,8 +36,7 @@
 
 #define SERIAL_TIMEOUT 1 //seconds
 //#define NJP_DEBUG(priority, devName, msg) INDI::Logger::getInstance().print(devName,  priority, __FILE__, __LINE__, msg)
-//#define NJP_DEBUGF(priority, devName, msg, ...) \
-    INDI::Logger::getInstance().print(devName, priority, __FILE__, __LINE__, msg, __VA_ARGS__)
+//#define NJP_DEBUGF(priority, devName, msg, ...)  INDI::Logger::getInstance().print(devName, priority, __FILE__, __LINE__, msg, __VA_ARGS__)
 #include "indilogger.h"
 #undef DEBUG
 #undef DEBUGF
@@ -103,12 +102,12 @@ CatsMountCtrl::~CatsMountCtrl()
 {
 }
 
-void CatsMountCtrl::Debug(int priority, char *msg)
+void CatsMountCtrl::Debug([[maybe_unused]] int priority, const char *msg)
 {
     LOG_INFO_DEVICE(mDevName.c_str(),msg);
 //    DEBUGDEVICE( mDevName.c_str(),priority,msg);
 }
-void CatsMountCtrl::Debugf(int priority, char *msg, ...)
+void CatsMountCtrl::Debugf([[maybe_unused]]int priority, const char *msg, ...)
 {
     va_list ap;
     va_start( ap, msg );

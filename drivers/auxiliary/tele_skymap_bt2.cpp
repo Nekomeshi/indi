@@ -135,7 +135,6 @@ TeleSkymapBT2::TeleSkymapBT2()
     //https://stackoverrun.com/ja/q/2425936
 
     const size_t bufSize = PATH_MAX + 1;
-    char pyPath[bufSize];
     char dirPath[bufSize];
     if(getExePath(dirPath, bufSize) < 0){
         LOG_INFO("Can not get exe path.");
@@ -214,7 +213,7 @@ void TeleSkymapBT2::ISGetProperties(const char *dev)
 {
     //  First we let our parent populate
     DefaultDevice::ISGetProperties(dev);
-    defineText(&ActiveDeviceTP);
+    defineProperty(&ActiveDeviceTP);
     loadConfig(true);
 }
 
@@ -317,8 +316,7 @@ void TeleSkymapBT2::TimerHit()
     if (!isConnected())
         return;
 
-
-    SetTimer(POLLMS);
+    SetTimer(getCurrentPollingPeriod());
 }
 
 void *TeleSkymapBT2::startClientThread(void *args)
@@ -389,7 +387,7 @@ void TeleSkymapBT2::startClientThreadMain()
         LOG_INFO("Can not get exe path.");
         return;
     }
-    sprintf(pyPath, "%s/tele_skymap_bt2_client.py", dirPath);
+    snprintf(pyPath, bufSize, "%s/tele_skymap_bt2_client.py", dirPath);
     LOG_INFO(pyPath);
 
     try{
@@ -429,7 +427,7 @@ void TeleSkymapBT2::startClientThreadMain()
             std::string funcname = extract<std::string>(t.attr("tb_frame").attr("f_code").attr("co_name"));
 
             char tmp[1024];
-            sprintf(tmp, "Python error line: %d   file: %s  func: %s", lineno, filename.c_str(), funcname.c_str());
+            sprintf(tmp, "Python error line: %ld   file: %s  func: %s", lineno, filename.c_str(), funcname.c_str());
             LOG_INFO(tmp);
             fp = fopen("A.txt", "at");
             fprintf(fp, "%s\n", tmp);
@@ -438,7 +436,7 @@ void TeleSkymapBT2::startClientThreadMain()
         }
         return;
     }
-    catch(std::exception e){
+    catch(std::exception &e){
         LOG_INFO(e.what());
         LOG_INFO("Start client failed");
         return;

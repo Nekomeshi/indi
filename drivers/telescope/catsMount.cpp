@@ -133,7 +133,7 @@ bool CatsMount::initProperties()
 
     // Slew Rates
     for(int i = 0;i < CatsMountCtrl::SLEW_RATE_NAME_NUM ;i++){
-        strncpy(SlewRateSP[i].label, CatsMountCtrl::SLEW_RATE_NAME[i], MAXINDILABEL);
+        snprintf(SlewRateSP[i].label, MAXINDILABEL, "%s", CatsMountCtrl::SLEW_RATE_NAME[i]);
     }
     SlewRateSP.reset();
 //    IUResetSwitch(&SlewRateSP);
@@ -259,18 +259,18 @@ bool CatsMount::updateProperties()
     {
 //        defineNumber(&GuideNSNP);
 //        defineNumber(&GuideWENP);
-        defineNumber(&GuideRateNP);
+        defineProperty(&GuideRateNP);
 
-        defineText(&FirmwareTP);
-        defineNumber(&EncoderStepNP);
-        defineNumber(&RawEncoderPosNP);
-        defineSwitch(&RawEncoderPosUpdateSP);
-        defineSwitch(&EncoderStepRaInvSP);
-        defineSwitch(&EncoderStepDecInvSP);
-        defineSwitch(&HemisphereSP);
-        defineSwitch(&ResetMountSP);
-        defineSwitch(&InitPositionSP);
-        defineNumber(&FovNP);
+        defineProperty(&FirmwareTP);
+        defineProperty(&EncoderStepNP);
+        defineProperty(&RawEncoderPosNP);
+        defineProperty(&RawEncoderPosUpdateSP);
+        defineProperty(&EncoderStepRaInvSP);
+        defineProperty(&EncoderStepDecInvSP);
+        defineProperty(&HemisphereSP);
+        defineProperty(&ResetMountSP);
+        defineProperty(&InitPositionSP);
+        defineProperty(&FovNP);
         getStartupData();
 
     }
@@ -577,7 +577,7 @@ bool CatsMount::Handshake()
 bool CatsMount::updateTime(ln_date *utc, double utc_offset)
 {
 //    fileout("updetime\n");
-    struct tm t = {0};
+    struct tm t = {};
     t.tm_year = utc->years - 1900;
     t.tm_mon = utc->months -1;
     t.tm_mday = utc->days;
@@ -588,7 +588,8 @@ bool CatsMount::updateTime(ln_date *utc, double utc_offset)
     time_t tt = mktime(&t) + (long)(utc_offset*3600.0 + 0.5);// utc->localtime
     //stime will be obsoleted.
 //    stime(&tt);//set time got from Client
-    struct timespec ts = {.tv_sec = tt};
+    struct timespec ts = {};
+    ts.tv_sec = tt;
     clock_settime(CLOCK_REALTIME, &ts);
 
     DEBUGF(DBG_SCOPE, "  CatsMount::updateTime julian day = %lf offset = %lf", ln_get_julian_day(utc), utc_offset*15);
@@ -704,13 +705,13 @@ bool CatsMount::Abort()
 }
 
 
-void CatsMount::debugTriggered(bool enable)
+void CatsMount::debugTriggered([[maybe_unused]]bool enable)
 {
     // driver->setDebug(enable);
 }
 
 
-void CatsMount::simulationTriggered(bool enable)
+void CatsMount::simulationTriggered([[maybe_unused]]bool enable)
 {
     // driver->setSimulation(enable);
 }

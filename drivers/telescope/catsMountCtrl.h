@@ -173,8 +173,8 @@ private:
     bool mIsStepDecInv;
 
     std::string mDevName;
-    void Debug(int priority, char *msg);
-    void Debugf(int priority, char *msg, ...);
+    void Debug(int priority, const char *msg);
+    void Debugf(int priority, const char *msg, ...);
 
     bool mIsSlewing;
     uint32_t DBG_SCOPE;
